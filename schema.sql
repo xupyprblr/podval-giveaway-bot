@@ -8,7 +8,9 @@ CREATE TABLE IF NOT EXISTS giveaways (
   channel_id       TEXT,                              -- канал конкурса (chat id), NULL = CHANNEL_ID из настроек
   channel_title    TEXT,
   channel_url      TEXT,
-  post_text        TEXT,                              -- свой текст поста из /new, NULL = стандартный
+  post_text        TEXT,                              -- свой текст поста (HTML), NULL = стандартный
+  post_media_type  TEXT,                              -- photo | video | animation, NULL = пост без медиа
+  post_media_id    TEXT,                              -- file_id медиа в Telegram
   post_message_id  INTEGER,                           -- id поста в канале
   counter_shown    INTEGER NOT NULL DEFAULT -1,       -- сколько участников сейчас написано на кнопке
   created_at       INTEGER NOT NULL,

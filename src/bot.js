@@ -91,6 +91,8 @@ const MIGRATIONS = [
   'ALTER TABLE giveaways ADD COLUMN channel_id TEXT',
   'ALTER TABLE giveaways ADD COLUMN channel_title TEXT',
   'ALTER TABLE giveaways ADD COLUMN channel_url TEXT',
+  'ALTER TABLE giveaways ADD COLUMN post_media_type TEXT',
+  'ALTER TABLE giveaways ADD COLUMN post_media_id TEXT',
   `CREATE TABLE IF NOT EXISTS channels (chat_id TEXT PRIMARY KEY, title TEXT, username TEXT, url TEXT,
      is_admin INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS admin_state (user_id INTEGER PRIMARY KEY, awaiting TEXT NOT NULL,
@@ -368,9 +370,29 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     return `🎄 <b>Новогодний конкурс!</b>\n\nРазыгрываем <b>${g.winners_count} × ${esc(c.prize)}</b> Подвального акробата.\n\n<b>Условия:</b>\n1. Подписка на этот канал\n2. Подписка на <a href="${esc(c.youtubeUrl)}">YouTube-канал</a>\n3. Нажать «Участвовать» под постом\n\nПриём заявок <b>${until(g)}</b>, потом бот выберет победителей случайным образом. Удачи! 🍀`;
   }
 
+  const MEDIA = { photo: 'sendPhoto', video: 'sendVideo', animation: 'sendAnimation' };
+  const CAPTION_MAX = 1024; // ограничение Telegram на подпись к медиа
+
+  /** Пост конкурса (текст или медиа с подписью) с кнопкой «Участвовать» в чат chatId. */
+  function sendPost(g, chatId) {
+    const text = g.post_text || defaultPost(g);
+    const reply_markup = postMarkup({ ...g, status: 'active' }, 0);
+    const method = MEDIA[g.post_media_type];
+    if (!method || !g.post_media_id) return send(chatId, text, { reply_markup });
+    return tg.call(method, { chat_id: chatId, [g.post_media_type]: g.post_media_id, caption: text, parse_mode: 'HTML', reply_markup });
+  }
+
+  /** Медиа из сообщения: самое большое фото, видео или гиф. */
+  function mediaOf(msg) {
+    if (msg.photo?.length) return { type: 'photo', id: msg.photo[msg.photo.length - 1].file_id };
+    if (msg.animation) return { type: 'animation', id: msg.animation.file_id };
+    if (msg.video) return { type: 'video', id: msg.video.file_id };
+    return null;
+  }
+
   /** Публикует пост конкурса в канал и открывает приём. */
   async function startGiveaway(g) {
-    const post = await send(chId(g), g.post_text || defaultPost(g), { reply_markup: postMarkup({ ...g, status: 'active' }, 0) });
+    const post = await sendPost(g, chId(g));
     await db.prepare("UPDATE giveaways SET status = 'active', post_message_id = ?, counter_shown = 0 WHERE id = ?").bind(post.message_id, g.id).run();
     return post;
   }
@@ -612,7 +634,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
       `🏁 Окончание: <b>${g.ends_at ? fmt(g.ends_at) : 'нет, закрою вручную'}</b>`,
       `📢 Канал: <b>${esc(chTitle(g))}</b>`,
       `🏆 Победителей: <b>${g.winners_count}</b>`,
-      `📝 Текст поста: <b>${g.post_text ? 'свой' : 'стандартный'}</b>`,
+      `📝 Пост: <b>${g.post_text ? 'свой текст' : 'стандартный текст'}${g.post_media_id ? ` + ${{ photo: 'фото', video: 'видео', animation: 'гиф' }[g.post_media_type] || 'медиа'}` : ''}</b>`,
     ];
     if (!PRE.includes(g.status)) lines.push(`👥 Участников: <b>${n}</b>`);
     const rows = [];
@@ -672,7 +694,12 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     }
     if (key === 'text') {
       if (!PRE.includes(g.status)) return 'Пост уже опубликован, текст не поменять.';
-      await db.prepare('UPDATE giveaways SET post_text = ? WHERE id = ?').bind(raw || null, g.id).run();
+      const v = raw && typeof raw === 'object' ? raw : { html: raw || null, media: null };
+      if (v.media && v.plainLength > CAPTION_MAX) {
+        return `К фото или видео Telegram разрешает подпись до ${CAPTION_MAX} символов, а у тебя ${v.plainLength}. Сократи текст.`;
+      }
+      await db.prepare('UPDATE giveaways SET post_text = ?, post_media_type = ?, post_media_id = ? WHERE id = ?')
+        .bind(v.html || null, v.media?.type || null, v.media?.id || null, g.id).run();
       return null;
     }
     return 'Неизвестная настройка.';
@@ -685,8 +712,8 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
       [[btn('Без даты, закрою вручную', 'a:set:end:-')]]],
     winners: () => ['🏆 <b>Сколько победителей?</b>\n\nНажми кнопку или пришли число от 1 до 100.',
       [[1, 2, 3, 5, 10].map((n) => btn(String(n), `a:set:winners:${n}`))]],
-    text: () => ['📝 <b>Пришли текст поста конкурса.</b>\n\nМожно с форматированием Telegram (жирный, курсив, ссылки). Кнопку «Участвовать» бот добавит сам. Условия участия лучше перечислить в тексте.',
-      [[btn('Стандартный текст', 'a:set:text:-')]]],
+    text: () => ['📝 <b>Пришли пост конкурса.</b>\n\nТекстом или фото/видео/гиф с подписью (подпись до 1024 символов, это ограничение Telegram). Можно с форматированием: жирный, курсив, ссылки. Кнопку «Участвовать» бот добавит сам. Условия участия лучше перечислить в тексте.',
+      [[btn('Стандартный текст без фото', 'a:set:text:-')]]],
   };
 
   /** Нажатие кнопки панели. Возвращает текст всплывашки или null. */
@@ -747,7 +774,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
       return 'Сохранено';
     }
     if (action === 'preview') {
-      await send(chat, g.post_text || defaultPost(g), { reply_markup: postMarkup({ ...g, status: 'active' }, 0) });
+      await sendPost(g, chat);
       await send(chat, '☝️ Так пост будет выглядеть в канале.');
       const p = await panel(g);
       await send(chat, p.text, { reply_markup: p.reply_markup });
@@ -806,10 +833,12 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
       const p = await panel(await q.giveaway(g.id));
       return send(chat, `✅ Сохранил.\n\n${p.text}`, { reply_markup: p.reply_markup });
     }
+    const plain = msg.text || msg.caption || '';
+    const media = mediaOf(msg);
     const raw = st.awaiting === 'text'
-      ? entitiesToHtml(msg.text || msg.caption || '', msg.entities || msg.caption_entities || []).trim()
+      ? { html: entitiesToHtml(plain, msg.entities || msg.caption_entities || []).trim(), media, plainLength: plain.length }
       : String(msg.text || '').trim();
-    if (!raw) return send(chat, 'Пришли ответ текстом.', { reply_markup: kb([[btn('✖️ Отмена', 'a:panel')]]) });
+    if (st.awaiting === 'text' ? !raw.html && !media : !raw) return send(chat, 'Пришли ответ текстом.', { reply_markup: kb([[btn('✖️ Отмена', 'a:panel')]]) });
     const err = await applySetting(g, st.awaiting, raw);
     if (err) return send(chat, `${esc(err)}\nПопробуй ещё раз.`, { reply_markup: kb([[btn('✖️ Отмена', 'a:panel')]]) });
     await clearState(msg.from.id);
