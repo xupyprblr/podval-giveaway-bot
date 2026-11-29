@@ -1,9 +1,11 @@
 -- Схема D1 для бота конкурсов
 CREATE TABLE IF NOT EXISTS giveaways (
   id               INTEGER PRIMARY KEY AUTOINCREMENT,
-  status           TEXT    NOT NULL DEFAULT 'active', -- active | closed | drawn
+  status           TEXT    NOT NULL DEFAULT 'active', -- scheduled | active | closed | drawing | preview | drawn
   winners_count    INTEGER NOT NULL DEFAULT 3,
-  draw_at          INTEGER,                           -- unix-время автоподведения итогов, NULL = вручную
+  starts_at        INTEGER,                           -- unix-время начала: публикация поста и старт приёма
+  ends_at          INTEGER,                           -- unix-время окончания приёма заявок, NULL = до /close
+  post_text        TEXT,                              -- свой текст поста из /new, NULL = стандартный
   post_message_id  INTEGER,                           -- id поста в канале
   counter_shown    INTEGER NOT NULL DEFAULT -1,       -- сколько участников сейчас написано на кнопке
   created_at       INTEGER NOT NULL,
