@@ -108,7 +108,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
   function stepScreen(g, step) {
     if (step === 'tg') {
       return {
-        text: `🎄 <b>Новогодний конкурс Подвального акробата</b>\n\nРазыгрываем ${c.winnersCount} × ${esc(c.prize)}. Приём заявок: <b>${until(g)}</b>.\n\n<b>Шаг 1 из 2.</b> Подпишись на Telegram-канал и нажми «Проверить».`,
+        text: `🎄 <b>Новогодний конкурс Подвального акробата</b>\n\nРазыгрываем ${g.winners_count} × ${esc(c.prize)}. Приём заявок: <b>${until(g)}</b>.\n\n<b>Шаг 1 из 2.</b> Подпишись на Telegram-канал и нажми «Проверить».`,
         reply_markup: { inline_keyboard: [[{ text: '📢 Открыть канал', url: c.channelUrl }], [{ text: '✅ Проверить', callback_data: `chk:${g.id}` }]] },
       };
     }
@@ -292,6 +292,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
 /new [НАЧАЛО] [ОКОНЧАНИЕ] — создать конкурс. Даты в виде ДД.ММ.ГГГГ ЧЧ:ММ. Без дат: старт сейчас, приём до /close. Одна дата: старт сейчас, это окончание. Со второй строки можно дать свой текст поста.
 /begin ДАТА — перенести начало (пока конкурс не начался). /begin без даты — начать сейчас
 /end ДАТА — сменить окончание приёма заявок
+/winners N — число победителей (до выбора победителей). По умолчанию ${c.winnersCount}
 /stats — настройки, участники и победители
 /close — закрыть приём заявок
 /open — снова открыть приём
@@ -312,7 +313,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     return post;
   }
 
-  const schedule = (g) => `начало ${g.starts_at ? fmt(g.starts_at) : '—'}, приём заявок ${until(g)}`;
+  const schedule = (g) => `начало ${g.starts_at ? fmt(g.starts_at) : '—'}, приём заявок ${until(g)}, победителей: ${g.winners_count}`;
 
   async function adminCommand(msg, cmd, arg, rest) {
     const chat = msg.chat.id;
@@ -348,6 +349,15 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
         if (g.ends_at && t >= g.ends_at) return send(chat, 'Начало должно быть раньше окончания.');
         await db.prepare('UPDATE giveaways SET starts_at = ? WHERE id = ?').bind(t, g.id).run();
         return send(chat, `Начало перенесено: ${schedule({ ...g, starts_at: t })}.`);
+      }
+      case '/winners': {
+        const g = await q.current();
+        if (!g || !['scheduled', 'active', 'closed'].includes(g.status)) return send(chat, 'Число победителей можно менять только до выбора победителей.');
+        const n = Number(arg);
+        if (!Number.isInteger(n) || n < 1 || n > 100) return send(chat, 'Пример: /winners 5 (от 1 до 100)');
+        await db.prepare('UPDATE giveaways SET winners_count = ? WHERE id = ?').bind(n, g.id).run();
+        const note = g.post_message_id ? '\nПост в канале уже опубликован, число призов в его тексте само не поменяется: поправь пост вручную.' : '';
+        return send(chat, `Победителей в конкурсе #${g.id}: ${n}.${note}`);
       }
       case '/end': case '/date': {
         const g = await q.current();

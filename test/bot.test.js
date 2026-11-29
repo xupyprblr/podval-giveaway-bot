@@ -213,6 +213,23 @@ test('расписание: пост выходит в момент начала
   assert.equal(db.raw.prepare('SELECT COUNT(*) n FROM participants').get().n, 1);
 });
 
+test('настройки: число победителей меняется до выбора победителей', async () => {
+  const ids = [600, 601, 602, 603, 604, 605];
+  const { bot, tg, db, setNow } = setup(ids);
+  await bot.handleUpdate(msg(ADMIN, '/new 02.12.2026 10:00 31.12.2026 20:00'));
+  await bot.handleUpdate(msg(ADMIN, '/winners 0'));
+  await bot.handleUpdate(msg(ADMIN, '/winners 5'));
+  assert.equal(db.raw.prepare('SELECT winners_count n FROM giveaways').get().n, 5);
+  setNow(parseDate('02.12.2026 10:00', 180));
+  await bot.tick();
+  assert.match(last(tg, 'sendMessage', '@podval').text, /5 × футболку/);
+  for (const id of ids) await bot.handleUpdate(cb(id, 'join:1'));
+  await bot.handleUpdate(msg(ADMIN, '/draw'));
+  assert.equal(db.raw.prepare('SELECT COUNT(*) n FROM winners').get().n, 5);
+  await bot.handleUpdate(msg(ADMIN, '/winners 2')); // после выбора уже нельзя
+  assert.equal(db.raw.prepare('SELECT winners_count n FROM giveaways').get().n, 5);
+});
+
 test('настройки: неверные даты отклоняются', async () => {
   const { bot, db } = setup();
   await bot.handleUpdate(msg(ADMIN, '/new 31.12.2026 20:00 02.12.2026 10:00')); // конец раньше начала
