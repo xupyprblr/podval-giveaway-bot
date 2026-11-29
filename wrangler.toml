@@ -8,7 +8,7 @@ crons = ["* * * * *"] # раз в минуту: старт по расписан
 [[d1_databases]]
 binding = "DB"
 database_name = "podval-giveaway"
-database_id = "ВСТАВИТЬ_ПОСЛЕ_wrangler_d1_create"
+database_id = "0a4d9d63-ce7c-4846-9f89-8d42afecc471"
 
 [vars]
 CHANNEL_ID = "@test_giveaway_podval"                  # @username канала или -100…
