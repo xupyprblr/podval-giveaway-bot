@@ -1,0 +1,24 @@
+name = "podval-giveaway-bot"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+[triggers]
+crons = ["* * * * *"] # раз в минуту: автоитоги и счётчик под постом
+
+[[d1_databases]]
+binding = "DB"
+database_name = "podval-giveaway"
+database_id = "ВСТАВИТЬ_ПОСЛЕ_wrangler_d1_create"
+
+[vars]
+CHANNEL_ID = "@ВСТАВИТЬ_КАНАЛ"                  # @username канала или -100…
+CHANNEL_URL = "https://t.me/ВСТАВИТЬ_КАНАЛ"
+YOUTUBE_URL = "https://www.youtube.com/@ВСТАВИТЬ_КАНАЛ"
+BOT_USERNAME = "ВСТАВИТЬ_ИМЯ_БОТА"
+ADMIN_IDS = "ВСТАВИТЬ_ID"                       # через запятую, узнать: /myid в боте
+TZ_OFFSET_MIN = "180"                           # Москва
+WINNERS_COUNT = "3"
+CONFIRM_HOURS = "48"
+PRIZE = "футболку"
+
+# Секреты (не в git): npx wrangler secret put BOT_TOKEN / WEBHOOK_SECRET

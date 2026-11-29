@@ -1,0 +1,198 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { createBot, parseDate, formatDate } from '../src/bot.js';
+import { randomInt, shuffle } from '../src/random.js';
+import { TgError } from '../src/tg.js';
+
+// D1-совместимая обёртка над node:sqlite
+function fakeD1() {
+  const db = new DatabaseSync(':memory:');
+  db.exec(readFileSync(new URL('../schema.sql', import.meta.url), 'utf8'));
+  return {
+    raw: db,
+    prepare(sql) {
+      let args = [];
+      const st = () => db.prepare(sql);
+      return {
+        bind(...a) { args = a; return this; },
+        async first() { return st().get(...args) ?? null; },
+        async all() { return { results: st().all(...args) }; },
+        async run() { const r = st().run(...args); return { meta: { changes: Number(r.changes) } }; },
+      };
+    },
+  };
+}
+
+// Фейковый Telegram: подписчики канала, журнал вызовов
+function fakeTg(members) {
+  const calls = [];
+  let mid = 100;
+  const tg = {
+    calls,
+    blocked: new Set(),
+    async call(method, p) {
+      calls.push({ method, ...p });
+      if (method === 'getChatMember') {
+        if (!members.has(p.user_id)) throw new TgError(method, { error_code: 400, description: 'Bad Request: user not found' });
+        return { status: 'member' };
+      }
+      if (method === 'sendMessage' && tg.blocked.has(p.chat_id)) {
+        throw new TgError(method, { error_code: 403, description: 'Forbidden: bot was blocked by the user' });
+      }
+      if (method === 'sendMessage') return { message_id: ++mid };
+      return true;
+    },
+    async sendDocument(chat_id, filename, content) { calls.push({ method: 'sendDocument', chat_id, filename, content }); },
+  };
+  return tg;
+}
+
+const ADMIN = 1;
+const config = {
+  channelId: '@podval', channelUrl: 'https://t.me/podval', youtubeUrl: 'https://youtube.com/@podval',
+  botUsername: 'podval_bot', admins: [ADMIN], tzOffsetMin: 180, winnersCount: 3, confirmHours: 48, prize: 'футболку',
+};
+
+function setup(memberIds = []) {
+  const db = fakeD1();
+  const members = new Set(memberIds);
+  const tg = fakeTg(members);
+  let t = parseDate('01.12.2026 12:00', 180);
+  const bot = createBot({ db, tg, config, now: () => t });
+  return { db, tg, bot, members, setNow: (v) => { t = v; } };
+}
+
+const msg = (from, text) => ({ message: { message_id: 5, chat: { id: from, type: 'private' }, from: { id: from, first_name: 'U' + from, username: 'u' + from }, text } });
+const cb = (from, data) => ({ callback_query: { id: 'cb', data, from: { id: from, first_name: 'U' + from }, message: { message_id: 9, chat: { id: from } } } });
+const last = (tg, method, chat) => [...tg.calls].reverse().find((c) => c.method === method && (chat === undefined || c.chat_id === chat));
+
+test('даты: разбор и вывод в МСК', () => {
+  const t = parseDate('31.12.2026 20:00', 180);
+  assert.equal(new Date(t * 1000).toISOString(), '2026-12-31T17:00:00.000Z');
+  assert.equal(formatDate(t, 180), '31.12.2026 20:00');
+  assert.equal(parseDate('32.12.2026 20:00', 180), null);
+  assert.equal(parseDate('завтра', 180), null);
+});
+
+test('рандом: диапазон и равномерность', () => {
+  const counts = [0, 0, 0];
+  for (let i = 0; i < 30000; i++) counts[randomInt(3)]++;
+  for (const n of counts) assert.ok(n > 9300 && n < 10700, `перекос: ${counts}`);
+  const s = shuffle([1, 2, 3, 4, 5]);
+  assert.deepEqual([...s].sort(), [1, 2, 3, 4, 5]);
+});
+
+test('публикация конкурса только админом', async () => {
+  const { bot, tg, db } = setup();
+  await bot.handleUpdate(msg(7, '/new 31.12.2026 20:00'));
+  assert.equal(db.raw.prepare('SELECT COUNT(*) n FROM giveaways').get().n, 0);
+  await bot.handleUpdate(msg(ADMIN, '/new 31.12.2026 20:00'));
+  const post = last(tg, 'sendMessage', '@podval');
+  assert.match(post.text, /31\.12\.2026 20:00/);
+  assert.equal(post.reply_markup.inline_keyboard[0][0].url, 'https://t.me/podval_bot?start=g1');
+  // второй конкурс поверх незавершённого не создаётся
+  await bot.handleUpdate(msg(ADMIN, '/new 31.12.2026 21:00'));
+  assert.equal(db.raw.prepare('SELECT COUNT(*) n FROM giveaways').get().n, 1);
+});
+
+test('участие: без подписки на ТГ не пускает, с подпиской выдаёт номер', async () => {
+  const { bot, tg, db, members } = setup();
+  await bot.handleUpdate(msg(ADMIN, '/new 31.12.2026 20:00'));
+
+  await bot.handleUpdate(msg(10, '/start g1'));
+  assert.match(last(tg, 'sendMessage', 10).text, /Шаг 1 из 2/);
+  await bot.handleUpdate(cb(10, 'join:1'));
+  assert.equal(last(tg, 'answerCallbackQuery').show_alert, true);
+  assert.equal(db.raw.prepare('SELECT COUNT(*) n FROM participants').get().n, 0);
+
+  members.add(10);
+  await bot.handleUpdate(cb(10, 'chk:1'));
+  assert.match(last(tg, 'editMessageText', 10).text, /Шаг 2 из 2/);
+  await bot.handleUpdate(cb(10, 'join:1'));
+  assert.match(last(tg, 'editMessageText', 10).text, /№1/);
+  // повторное нажатие не создаёт дубль
+  await bot.handleUpdate(cb(10, 'join:1'));
+  members.add(11);
+  await bot.handleUpdate(cb(11, 'join:1'));
+  assert.deepEqual(db.raw.prepare('SELECT user_id, number FROM participants ORDER BY number').all().map((r) => [r.user_id, r.number]), [[10, 1], [11, 2]]);
+});
+
+test('счётчик под постом обновляется cron-ом только при изменении', async () => {
+  const { bot, tg, members } = setup([10]);
+  await bot.handleUpdate(msg(ADMIN, '/new 31.12.2026 20:00'));
+  await bot.handleUpdate(cb(10, 'join:1'));
+  await bot.tick();
+  assert.equal(last(tg, 'editMessageReplyMarkup').reply_markup.inline_keyboard[0][0].text, '🎁 Участвовать · 1');
+  const before = tg.calls.length;
+  await bot.tick();
+  assert.equal(tg.calls.filter((c, i) => i >= before && c.method === 'editMessageReplyMarkup').length, 0);
+  members.add(11);
+});
+
+test('итоги: 3 разных победителя, отписавшиеся выбывают, повторно не подводятся', async () => {
+  const ids = Array.from({ length: 10 }, (_, i) => 100 + i);
+  const { bot, tg, db, members, setNow } = setup(ids);
+  await bot.handleUpdate(msg(ADMIN, '/new 31.12.2026 20:00'));
+  for (const id of ids) await bot.handleUpdate(cb(id, 'join:1'));
+  // 7 человек отписались, остаются 3: они и должны победить
+  for (const id of ids.slice(3)) members.delete(id);
+
+  await bot.tick(); // ещё рано
+  assert.equal(db.raw.prepare('SELECT status FROM giveaways').get().status, 'active');
+
+  setNow(parseDate('31.12.2026 20:00', 180));
+  await bot.tick();
+  const ws = db.raw.prepare('SELECT user_id, place FROM winners ORDER BY place').all();
+  assert.deepEqual(ws.map((w) => w.user_id).sort(), ids.slice(0, 3));
+  assert.deepEqual(ws.map((w) => w.place), [1, 2, 3]);
+  assert.match(last(tg, 'sendMessage', '@podval').text, /Итоги/);
+  for (const id of ids.slice(0, 3)) assert.match(last(tg, 'sendMessage', id).text, /победил/);
+
+  const r = await bot.draw(1);
+  assert.ok(r.error);
+  assert.equal(db.raw.prepare('SELECT COUNT(*) n FROM winners').get().n, 3);
+});
+
+test('скрин от победителя уходит админу, перерозыгрыш выбирает нового', async () => {
+  const ids = [200, 201, 202, 203, 204];
+  const { bot, tg, db } = setup(ids);
+  await bot.handleUpdate(msg(ADMIN, '/new'));
+  for (const id of ids) await bot.handleUpdate(cb(id, 'join:1'));
+  await bot.handleUpdate(msg(ADMIN, '/draw'));
+  const w1 = db.raw.prepare('SELECT user_id FROM winners WHERE place = 1').get().user_id;
+
+  await bot.handleUpdate({ message: { message_id: 77, chat: { id: w1, type: 'private' }, from: { id: w1 }, photo: [{}] } });
+  assert.equal(last(tg, 'copyMessage', ADMIN).message_id, 77);
+  const kb = last(tg, 'sendMessage', ADMIN).reply_markup.inline_keyboard[0];
+  assert.equal(kb[1].callback_data, `rr:1:${w1}`);
+
+  await bot.handleUpdate(cb(ADMIN, `rr:1:${w1}`));
+  const rows = db.raw.prepare('SELECT user_id, status FROM winners WHERE place = 1').all();
+  assert.equal(rows.length, 2);
+  assert.equal(rows.find((r) => r.user_id === w1).status, 'rejected');
+  const fresh = rows.find((r) => r.user_id !== w1);
+  assert.equal(fresh.status, 'pending');
+  assert.equal(db.raw.prepare('SELECT COUNT(DISTINCT user_id) n FROM winners').get().n, 4);
+
+  await bot.handleUpdate(cb(ADMIN, `ok:1:${fresh.user_id}`));
+  assert.equal(db.raw.prepare('SELECT status FROM winners WHERE user_id = ?').get(fresh.user_id).status, 'confirmed');
+});
+
+test('если победитель заблокировал бота, админ получает предупреждение', async () => {
+  const { bot, tg } = setup([300]);
+  await bot.handleUpdate(msg(ADMIN, '/new'));
+  await bot.handleUpdate(cb(300, 'join:1'));
+  tg.blocked.add(300);
+  await bot.handleUpdate(msg(ADMIN, '/draw'));
+  assert.ok(tg.calls.some((c) => c.method === 'sendMessage' && c.chat_id === ADMIN && /Не смог написать/.test(c.text)));
+});
+
+test('экспорт CSV', async () => {
+  const { bot, tg } = setup([400]);
+  await bot.handleUpdate(msg(ADMIN, '/new'));
+  await bot.handleUpdate(cb(400, 'join:1'));
+  await bot.handleUpdate(msg(ADMIN, '/export'));
+  assert.match(last(tg, 'sendDocument').content, /"1","400"/);
+});

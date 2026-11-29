@@ -1,0 +1,13 @@
+{
+  "name": "podval-giveaway-bot",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --no-warnings --test test/*.test.js",
+    "deploy": "wrangler deploy",
+    "db:init": "wrangler d1 execute podval-giveaway --remote --file=schema.sql"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

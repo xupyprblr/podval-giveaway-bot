@@ -1,0 +1,32 @@
+-- Схема D1 для бота конкурсов
+CREATE TABLE IF NOT EXISTS giveaways (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  status           TEXT    NOT NULL DEFAULT 'active', -- active | closed | drawn
+  winners_count    INTEGER NOT NULL DEFAULT 3,
+  draw_at          INTEGER,                           -- unix-время автоподведения итогов, NULL = вручную
+  post_message_id  INTEGER,                           -- id поста в канале
+  counter_shown    INTEGER NOT NULL DEFAULT -1,       -- сколько участников сейчас написано на кнопке
+  created_at       INTEGER NOT NULL,
+  drawn_at         INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS participants (
+  giveaway_id  INTEGER NOT NULL,
+  user_id      INTEGER NOT NULL,
+  number       INTEGER NOT NULL,
+  username     TEXT,
+  first_name   TEXT,
+  joined_at    INTEGER NOT NULL,
+  left_channel INTEGER NOT NULL DEFAULT 0,            -- 1 = отписался к моменту итогов
+  PRIMARY KEY (giveaway_id, user_id),
+  UNIQUE (giveaway_id, number)
+);
+
+CREATE TABLE IF NOT EXISTS winners (
+  giveaway_id  INTEGER NOT NULL,
+  user_id      INTEGER NOT NULL,
+  place        INTEGER NOT NULL,
+  status       TEXT    NOT NULL DEFAULT 'pending',    -- pending | confirmed | rejected
+  drawn_at     INTEGER NOT NULL,
+  PRIMARY KEY (giveaway_id, user_id)
+);
