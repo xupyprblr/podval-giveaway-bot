@@ -5,6 +5,9 @@ CREATE TABLE IF NOT EXISTS giveaways (
   winners_count    INTEGER NOT NULL DEFAULT 3,
   starts_at        INTEGER,                           -- unix-время начала: публикация поста и старт приёма
   ends_at          INTEGER,                           -- unix-время окончания приёма заявок, NULL = до /close
+  channel_id       TEXT,                              -- канал конкурса (chat id), NULL = CHANNEL_ID из настроек
+  channel_title    TEXT,
+  channel_url      TEXT,
   post_text        TEXT,                              -- свой текст поста из /new, NULL = стандартный
   post_message_id  INTEGER,                           -- id поста в канале
   counter_shown    INTEGER NOT NULL DEFAULT -1,       -- сколько участников сейчас написано на кнопке
@@ -31,6 +34,16 @@ CREATE TABLE IF NOT EXISTS winners (
   status       TEXT    NOT NULL DEFAULT 'pending',    -- pending | confirmed | rejected
   drawn_at     INTEGER NOT NULL,
   PRIMARY KEY (giveaway_id, user_id)
+);
+
+-- каналы, где бот админ (запоминаются сами, когда бота добавляют админом)
+CREATE TABLE IF NOT EXISTS channels (
+  chat_id     TEXT    PRIMARY KEY,                    -- -100…
+  title       TEXT,
+  username    TEXT,
+  url         TEXT,                                   -- t.me/username или ссылка-приглашение
+  is_admin    INTEGER NOT NULL DEFAULT 1,
+  updated_at  INTEGER NOT NULL
 );
 
 -- что бот ждёт от админа в ответ на вопрос панели (создаётся и ботом сам, если таблицы нет)

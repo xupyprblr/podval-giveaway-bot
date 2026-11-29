@@ -32,8 +32,19 @@ function fakeTg(members) {
   const tg = {
     calls,
     blocked: new Set(),
+    chats: {},
     async call(method, p) {
       calls.push({ method, ...p });
+      if (method === 'getMe') return { id: 999, username: 'podval_bot' };
+      if (method === 'getChat') {
+        const ch = tg.chats[p.chat_id] || Object.values(tg.chats).find((x) => '@' + x.username === p.chat_id);
+        if (!ch) throw new TgError(method, { error_code: 400, description: 'Bad Request: chat not found' });
+        return ch;
+      }
+      if (method === 'getChatMember' && p.user_id === 999) {
+        const ch = tg.chats[p.chat_id];
+        return { status: ch?.botAdmin ? 'administrator' : 'left', can_post_messages: true };
+      }
       if (method === 'getChatMember') {
         if (!members.has(p.user_id)) throw new TgError(method, { error_code: 400, description: 'Bad Request: user not found' });
         return { status: 'member' };
@@ -371,4 +382,46 @@ test('панель: запуск сразу и удаление черновик
   assert.equal(db.raw.prepare('SELECT status FROM giveaways').get().status, 'active');
   assert.equal(tg.calls.filter((c) => c.method === 'sendMessage' && c.chat_id === '@podval').length, 1);
   assert.match(last(tg, 'sendMessage', '@podval').text, /до объявления итогов/);
+});
+
+test('каналы: бот запоминает каналы и конкурс публикуется в выбранный', async () => {
+  const { bot, tg, db } = setup([800]);
+  tg.chats['-100500'] = { id: -100500, type: 'channel', title: 'Подвальный акробат', username: 'podval_main', botAdmin: true };
+  tg.chats['-100600'] = { id: -100600, type: 'channel', title: 'Закрытый', invite_link: 'https://t.me/+abc', botAdmin: true };
+  tg.chats['-100700'] = { id: -100700, type: 'channel', title: 'Чужой', username: 'alien', botAdmin: false };
+
+  // бота сделали админом канала: канал запомнился, админу пришло уведомление
+  await bot.handleUpdate({ my_chat_member: { chat: { id: -100500, type: 'channel', title: 'Подвальный акробат' }, new_chat_member: { status: 'administrator' } } });
+  assert.match(last(tg, 'sendMessage', ADMIN).text, /стал админом канала «Подвальный акробат»/);
+  // закрытый канал добавляется пересылкой поста
+  await bot.handleUpdate({ message: { message_id: 8, chat: { id: ADMIN, type: 'private' }, from: { id: ADMIN }, text: 'пост', forward_origin: { type: 'channel', chat: { id: -100600, type: 'channel', title: 'Закрытый' } } } });
+  assert.match(last(tg, 'sendMessage', ADMIN).text, /«Закрытый» добавлен/);
+  // канал, где бот не админ, не добавляется
+  await bot.handleUpdate(cb(ADMIN, 'a:new'));
+  await bot.handleUpdate(cb(ADMIN, 'a:channel'));
+  await bot.handleUpdate(msg(ADMIN, '@alien'));
+  assert.match(last(tg, 'sendMessage', ADMIN).text, /не админ канала/);
+  const urls = db.raw.prepare('SELECT chat_id, url FROM channels ORDER BY chat_id').all().map((r) => [r.chat_id, r.url]);
+  assert.deepEqual(urls, [['-100500', 'https://t.me/podval_main'], ['-100600', 'https://t.me/+abc']]);
+
+  const kbd = last(tg, 'editMessageText', ADMIN).reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  assert.ok(kbd.includes('a:pick:-100500') && kbd.includes('a:pick:-100600') && kbd.includes('a:set:channel:-'));
+
+  await bot.handleUpdate(cb(ADMIN, 'a:pick:-100600'));
+  const g = () => db.raw.prepare('SELECT * FROM giveaways').get();
+  assert.equal(g().channel_id, '-100600');
+  assert.match(last(tg, 'editMessageText', ADMIN).text, /Канал: <b>Закрытый<\/b>/);
+
+  await bot.handleUpdate(cb(ADMIN, 'a:launch'));
+  assert.equal(g().status, 'active');
+  assert.equal(last(tg, 'sendMessage', '@podval'), undefined);
+  assert.ok(last(tg, 'sendMessage', '-100600'));
+  // участнику ссылка на выбранный канал, подписка проверяется в нём
+  await bot.handleUpdate(msg(801, '/start g1'));
+  assert.equal(last(tg, 'sendMessage', 801).reply_markup.inline_keyboard[0][0].url, 'https://t.me/+abc');
+  assert.equal(last(tg, 'getChatMember').chat_id, '-100600');
+
+  // бота убрали из админов: канал пропадает из списка
+  await bot.handleUpdate({ my_chat_member: { chat: { id: -100500, type: 'channel', title: 'Подвальный акробат' }, new_chat_member: { status: 'left' } } });
+  assert.equal(db.raw.prepare("SELECT is_admin FROM channels WHERE chat_id = '-100500'").get().is_admin, 0);
 });
