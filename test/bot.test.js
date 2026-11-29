@@ -478,3 +478,48 @@ test('панель: фото без подписи берёт стандартн
   await bot.handleUpdate(cb(ADMIN, 'a:set:text:-'));
   assert.equal(g().post_media_id, null);
 });
+
+test('итоги: свой текст и фото в черновике, публикация с фото', async () => {
+  const { bot, tg, db } = setup([950, 951]);
+  const g = () => db.raw.prepare('SELECT * FROM giveaways').get();
+  await bot.handleUpdate(msg(ADMIN, '/new'));
+  for (const id of [950, 951]) await bot.handleUpdate(cb(id, 'join:1'));
+  await bot.handleUpdate(msg(ADMIN, '/draw'));
+  const draft = last(tg, 'sendMessage', ADMIN);
+  assert.match(draft.text, /Итоги новогоднего конкурса/);
+  assert.ok(draft.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 'a:rtext'));
+
+  await bot.handleUpdate(cb(ADMIN, 'a:rtext'));
+  // слишком длинный текст к фото вместе со списком не влезает в подпись
+  await bot.handleUpdate({ message: { message_id: 9, chat: { id: ADMIN, type: 'private' }, from: { id: ADMIN }, photo: [{ file_id: 'r1' }], caption: 'y'.repeat(1000) } });
+  assert.match(last(tg, 'sendMessage', ADMIN).text, /Сократи свой текст/);
+  assert.equal(g().result_media_id, null);
+
+  await bot.handleUpdate({ message: { message_id: 9, chat: { id: ADMIN, type: 'private' }, from: { id: ADMIN }, photo: [{ file_id: 'r1' }],
+    caption: 'Футболки едут к победителям!', caption_entities: [{ type: 'bold', offset: 0, length: 8 }] } });
+  assert.equal(g().result_text, '<b>Футболки</b> едут к победителям!');
+  const d2 = last(tg, 'sendPhoto', ADMIN);
+  assert.equal(d2.photo, 'r1');
+  assert.match(d2.caption, /^<b>Футболки<\/b> едут к победителям!\n\nУчастников: <b>2<\/b>/);
+  assert.ok(!/Итоги новогоднего/.test(d2.caption));
+  assert.equal(last(tg, 'sendPhoto', '@podval'), undefined);
+
+  await bot.handleUpdate(cb(ADMIN, 'pub:1'));
+  const post = last(tg, 'sendPhoto', '@podval');
+  assert.equal(post.caption, d2.caption);
+  assert.equal(post.reply_parameters.message_id, g().post_message_id);
+  assert.equal(g().status, 'drawn');
+});
+
+test('итоги: сброс своего текста возвращает стандартный', async () => {
+  const { bot, tg, db } = setup([960]);
+  await bot.handleUpdate(msg(ADMIN, '/new'));
+  await bot.handleUpdate(cb(960, 'join:1'));
+  await bot.handleUpdate(msg(ADMIN, '/draw'));
+  await bot.handleUpdate(cb(ADMIN, 'a:rtext'));
+  await bot.handleUpdate(msg(ADMIN, 'Свой заголовок'));
+  assert.match(last(tg, 'sendMessage', ADMIN).text, /^Свой заголовок\n\nУчастников/);
+  await bot.handleUpdate(cb(ADMIN, 'a:set:rtext:-'));
+  assert.equal(db.raw.prepare('SELECT result_text FROM giveaways').get().result_text, null);
+  assert.match(last(tg, 'sendMessage', ADMIN).text, /Итоги новогоднего конкурса/);
+});

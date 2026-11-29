@@ -93,6 +93,9 @@ const MIGRATIONS = [
   'ALTER TABLE giveaways ADD COLUMN channel_url TEXT',
   'ALTER TABLE giveaways ADD COLUMN post_media_type TEXT',
   'ALTER TABLE giveaways ADD COLUMN post_media_id TEXT',
+  'ALTER TABLE giveaways ADD COLUMN result_text TEXT',
+  'ALTER TABLE giveaways ADD COLUMN result_media_type TEXT',
+  'ALTER TABLE giveaways ADD COLUMN result_media_id TEXT',
   `CREATE TABLE IF NOT EXISTS channels (chat_id TEXT PRIMARY KEY, title TEXT, username TEXT, url TEXT,
      is_admin INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS admin_state (user_id INTEGER PRIMARY KEY, awaiting TEXT NOT NULL,
@@ -261,20 +264,35 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     const list = ws.length
       ? ws.map((w) => `${w.place}. ${mention(w)} (№${w.number})`).join('\n')
       : 'Участников не нашлось 😢';
-    const text = `🎄 <b>Итоги новогоднего конкурса!</b>\n\nУчастников: <b>${total}</b>\n\n<b>Победители:</b>\n${list}\n\n` +
+    const head = g.result_text || '🎄 <b>Итоги новогоднего конкурса!</b>';
+    const text = `${head}\n\nУчастников: <b>${total}</b>\n\n<b>Победители:</b>\n${list}\n\n` +
       `Победители, бот уже написал вам в личку. Подтвердите подписку на YouTube в течение ${c.confirmHours} ч, иначе приз уйдёт другому участнику.`;
     return { text, ws, total, list };
   }
 
   const drawButton = (gid) => ({ inline_keyboard: [[{ text: '🎲 Выбрать победителей', callback_data: `draw:${gid}` }]] });
-  const publishButton = (gid) => ({ inline_keyboard: [[{ text: '📢 Опубликовать в канал', callback_data: `pub:${gid}` }]] });
+  const draftButtons = (g) => ({ inline_keyboard: [
+    [{ text: '📢 Опубликовать в канал', callback_data: `pub:${g.id}` }],
+    [{ text: '✏️ Свой текст и фото', callback_data: 'a:rtext' }],
+    ...(g.result_text || g.result_media_id ? [[{ text: '↩️ Стандартный текст без фото', callback_data: 'a:set:rtext:-' }]] : []),
+  ] });
+
+  /** Пост с итогами (текст или медиа с подписью) в чат chatId. */
+  async function sendResult(g, chatId, extra = {}) {
+    const { text } = await resultText(g);
+    const method = MEDIA[g.result_media_type];
+    if (!method || !g.result_media_id) return send(chatId, text, extra);
+    return tg.call(method, { chat_id: chatId, [g.result_media_type]: g.result_media_id, caption: text, parse_mode: 'HTML', ...extra });
+  }
 
   /** Показывает админам черновик поста с итогами и кнопку публикации. */
   async function sendDraft(g) {
     const { text, total } = await resultText(g);
     const left = (await db.prepare('SELECT COUNT(*) AS n FROM participants WHERE giveaway_id = ? AND left_channel = 1').bind(g.id).first()).n;
-    await notifyAdmins(`📝 <b>Победители выбраны.</b> Участников: ${total}, отписались к итогам: ${left}.\nНиже черновик поста. В канал он уйдёт только после кнопки «Опубликовать», победителям бот напишет тогда же.`);
-    await notifyAdmins(text, { reply_markup: publishButton(g.id) });
+    await notifyAdmins(`📝 <b>Победители выбраны.</b> Участников: ${total}, отписались к итогам: ${left}.\nНиже черновик поста. В канал он уйдёт только после кнопки «Опубликовать», победителям бот напишет тогда же. ` +
+      'Заголовок можно заменить своим текстом и добавить фото: кнопка «✏️ Свой текст и фото».');
+    const fresh = await q.giveaway(g.id);
+    for (const a of c.admins) await sendResult(fresh, a, { reply_markup: draftButtons(fresh) }).catch(() => {});
   }
 
   /** Первое нажатие: выбрать победителей и показать черновик. В канал ничего не уходит. */
@@ -314,10 +332,10 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     const lock = await db.prepare("UPDATE giveaways SET status = 'drawn' WHERE id = ? AND status = 'preview'").bind(g.id).run();
     if (!lock.meta?.changes) return { error: g.status === 'drawn' ? 'Итоги уже опубликованы.' : 'Сначала выбери победителей.' };
 
-    const { text, ws } = await resultText(g);
+    const { ws } = await resultText(g);
     let post;
     try {
-      post = await send(chId(g), text, g.post_message_id ? { reply_parameters: { message_id: g.post_message_id, allow_sending_without_reply: true } } : {});
+      post = await sendResult(g, chId(g), g.post_message_id ? { reply_parameters: { message_id: g.post_message_id, allow_sending_without_reply: true } } : {});
     } catch (e) {
       await db.prepare("UPDATE giveaways SET status = 'preview' WHERE id = ?").bind(g.id).run();
       return { error: `Не получилось опубликовать: ${e.message}` };
@@ -647,7 +665,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     if (g.status === 'scheduled') rows.push([btn('▶️ Начать сейчас', 'a:now')], [btn('🗑 Отменить конкурс', 'a:delask')]);
     if (g.status === 'active') rows.push([btn('🔒 Закрыть приём', 'a:close')], [btn('🎲 Выбрать победителей', 'a:drawask')]);
     if (g.status === 'closed') rows.push([btn('🔓 Открыть приём', 'a:open')], [btn('🎲 Выбрать победителей', `draw:${g.id}`)]);
-    if (g.status === 'preview') rows.push([btn('📝 Показать черновик итогов', `draw:${g.id}`)], [btn('📢 Опубликовать итоги', `pub:${g.id}`)]);
+    if (g.status === 'preview') rows.push([btn('📝 Показать черновик итогов', `draw:${g.id}`)], [btn('✏️ Свой текст и фото итогов', 'a:rtext')], [btn('📢 Опубликовать итоги', `pub:${g.id}`)]);
     if (g.status === 'drawn') rows.push([btn('➕ Новый конкурс', 'a:new')]);
     if (n) rows.push([btn('📊 Участники (CSV)', 'a:export')]);
     rows.push([btn('🔄 Обновить', 'a:panel'), btn('❓ Команды', 'a:help')]);
@@ -692,6 +710,18 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
       await db.prepare('UPDATE giveaways SET channel_id = ?, channel_title = ?, channel_url = ? WHERE id = ?').bind(ch.chat_id, ch.title, ch.url, g.id).run();
       return null;
     }
+    if (key === 'rtext') {
+      if (g.status !== 'preview') return 'Итоги уже опубликованы или ещё не выбраны.';
+      const v = raw && typeof raw === 'object' ? raw : { html: raw || null, media: null };
+      if (v.media) {
+        const { text } = await resultText({ ...g, result_text: v.html || null });
+        const len = plainLength(text);
+        if (len > CAPTION_MAX) return `К фото Telegram разрешает подпись до ${CAPTION_MAX} символов, а пост с итогами получится ${len}. Сократи свой текст на ${len - CAPTION_MAX}.`;
+      }
+      await db.prepare('UPDATE giveaways SET result_text = ?, result_media_type = ?, result_media_id = ? WHERE id = ?')
+        .bind(v.html || null, v.media?.type || null, v.media?.id || null, g.id).run();
+      return null;
+    }
     if (key === 'text') {
       if (!PRE.includes(g.status)) return 'Пост уже опубликован, текст не поменять.';
       const v = raw && typeof raw === 'object' ? raw : { html: raw || null, media: null };
@@ -705,7 +735,12 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     return 'Неизвестная настройка.';
   }
 
+  /** Длина текста, как её считает Telegram (без HTML-тегов). */
+  const plainLength = (html) => String(html).replace(/<[^>]*>/g, '').replace(/&(lt|gt|amp|quot);/g, '_').length;
+
   const QUESTIONS = {
+    rtext: () => ['✏️ <b>Пришли свой текст для поста с итогами.</b>\n\nОн встанет вместо заголовка «Итоги новогоднего конкурса!», а число участников и список победителей бот добавит ниже сам. ' +
+      'Можно прислать фото, видео или гиф с подписью. С медиа весь пост не длиннее 1024 символов (ограничение Telegram).', []],
     start: () => [`🕐 <b>Когда начать конкурс?</b>\n\nПришли дату и время (${tzLabel()}), например <code>01.12 12:00</code> или <code>01.12.2026 12:00</code>. В этот момент пост сам выйдет в канал.`,
       [[btn('⚡ Сразу при запуске', 'a:set:start:-')]]],
     end: () => [`🏁 <b>Когда закончить приём заявок?</b>\n\nПришли дату и время (${tzLabel()}), например <code>31.12 20:00</code>. В этот момент приём закроется и я пришлю кнопку выбора победителей.`,
@@ -760,6 +795,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     }
     if (QUESTIONS[action]) {
       if (action === 'start' && !PRE.includes(g.status)) return 'Конкурс уже начался.';
+      if (action === 'rtext' && g.status !== 'preview') return 'Итоги уже опубликованы или ещё не выбраны.';
       const [text, rows] = QUESTIONS[action]();
       const extra = action === 'start' && g.status !== 'draft' ? [] : rows;
       await setState(uid, action, g.id);
@@ -770,6 +806,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
       const err = await applySetting(g, key, value === '-' ? null : value);
       if (err) return err;
       await clearState(uid);
+      if (key === 'rtext') { await sendDraft(g); return 'Вернул стандартный текст'; }
       await showPanel();
       return 'Сохранено';
     }
@@ -835,13 +872,15 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     }
     const plain = msg.text || msg.caption || '';
     const media = mediaOf(msg);
-    const raw = st.awaiting === 'text'
+    const isPost = st.awaiting === 'text' || st.awaiting === 'rtext';
+    const raw = isPost
       ? { html: entitiesToHtml(plain, msg.entities || msg.caption_entities || []).trim(), media, plainLength: plain.length }
       : String(msg.text || '').trim();
-    if (st.awaiting === 'text' ? !raw.html && !media : !raw) return send(chat, 'Пришли ответ текстом.', { reply_markup: kb([[btn('✖️ Отмена', 'a:panel')]]) });
+    if (isPost ? !raw.html && !media : !raw) return send(chat, 'Пришли ответ текстом.', { reply_markup: kb([[btn('✖️ Отмена', 'a:panel')]]) });
     const err = await applySetting(g, st.awaiting, raw);
     if (err) return send(chat, `${esc(err)}\nПопробуй ещё раз.`, { reply_markup: kb([[btn('✖️ Отмена', 'a:panel')]]) });
     await clearState(msg.from.id);
+    if (st.awaiting === 'rtext') return sendDraft(g);
     const p = await panel(await q.giveaway(g.id));
     return send(chat, `✅ Сохранил.\n\n${p.text}`, { reply_markup: p.reply_markup });
   }
