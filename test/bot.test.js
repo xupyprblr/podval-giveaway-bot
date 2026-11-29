@@ -52,7 +52,7 @@ function fakeTg(members) {
       if (method === 'sendMessage' && tg.blocked.has(p.chat_id)) {
         throw new TgError(method, { error_code: 403, description: 'Forbidden: bot was blocked by the user' });
       }
-      if (method === 'sendMessage') return { message_id: ++mid };
+      if (['sendMessage', 'sendPhoto', 'sendVideo', 'sendAnimation'].includes(method)) return { message_id: ++mid };
       return true;
     },
     async sendDocument(chat_id, filename, content) { calls.push({ method: 'sendDocument', chat_id, filename, content }); },
@@ -424,4 +424,102 @@ test('каналы: бот запоминает каналы и конкурс �
   // бота убрали из админов: канал пропадает из списка
   await bot.handleUpdate({ my_chat_member: { chat: { id: -100500, type: 'channel', title: 'Подвальный акробат' }, new_chat_member: { status: 'left' } } });
   assert.equal(db.raw.prepare("SELECT is_admin FROM channels WHERE chat_id = '-100500'").get().is_admin, 0);
+});
+
+test('панель: пост конкурса с фото', async () => {
+  const { bot, tg, db } = setup([900]);
+  const g = () => db.raw.prepare('SELECT * FROM giveaways').get();
+  const photoMsg = (caption, extra = {}) => ({ message: { message_id: 9, chat: { id: ADMIN, type: 'private' }, from: { id: ADMIN },
+    photo: [{ file_id: 'small' }, { file_id: 'big' }], caption, ...extra } });
+
+  await bot.handleUpdate(cb(ADMIN, 'a:new'));
+  await bot.handleUpdate(cb(ADMIN, 'a:text'));
+  // подпись длиннее лимита Telegram не принимается
+  await bot.handleUpdate(photoMsg('x'.repeat(1025)));
+  assert.match(last(tg, 'sendMessage', ADMIN).text, /до 1024 символов/);
+  assert.equal(g().post_media_id, null);
+
+  await bot.handleUpdate(photoMsg('Разыгрываем футболки!', { caption_entities: [{ type: 'bold', offset: 0, length: 11 }] }));
+  assert.equal(g().post_media_type, 'photo');
+  assert.equal(g().post_media_id, 'big');
+  assert.equal(g().post_text, '<b>Разыгрываем</b> футболки!');
+  assert.match(last(tg, 'sendMessage', ADMIN).text, /свой текст \+ фото/);
+
+  await bot.handleUpdate(cb(ADMIN, 'a:preview'));
+  const pre = last(tg, 'sendPhoto', ADMIN);
+  assert.equal(pre.photo, 'big');
+  assert.equal(pre.caption, '<b>Разыгрываем</b> футболки!');
+
+  await bot.handleUpdate(cb(ADMIN, 'a:launch'));
+  const post = last(tg, 'sendPhoto', '@podval');
+  assert.equal(post.photo, 'big');
+  assert.equal(post.reply_markup.inline_keyboard[0][0].url, 'https://t.me/podval_bot?start=g1');
+  assert.ok(g().post_message_id);
+  assert.equal(last(tg, 'sendMessage', '@podval'), undefined);
+
+  // счётчик под постом с фото обновляется так же
+  await bot.handleUpdate(cb(900, 'join:1'));
+  await bot.tick();
+  assert.equal(last(tg, 'editMessageReplyMarkup').message_id, g().post_message_id);
+});
+
+test('панель: фото без подписи берёт стандартный текст, сброс убирает фото', async () => {
+  const { bot, tg, db } = setup();
+  const g = () => db.raw.prepare('SELECT * FROM giveaways').get();
+  await bot.handleUpdate(cb(ADMIN, 'a:new'));
+  await bot.handleUpdate(cb(ADMIN, 'a:text'));
+  await bot.handleUpdate({ message: { message_id: 9, chat: { id: ADMIN, type: 'private' }, from: { id: ADMIN }, photo: [{ file_id: 'p1' }] } });
+  assert.equal(g().post_media_id, 'p1');
+  assert.equal(g().post_text, null);
+  await bot.handleUpdate(cb(ADMIN, 'a:preview'));
+  assert.match(last(tg, 'sendPhoto', ADMIN).caption, /Новогодний конкурс/);
+
+  await bot.handleUpdate(cb(ADMIN, 'a:text'));
+  await bot.handleUpdate(cb(ADMIN, 'a:set:text:-'));
+  assert.equal(g().post_media_id, null);
+});
+
+test('итоги: свой текст и фото в черновике, публикация с фото', async () => {
+  const { bot, tg, db } = setup([950, 951]);
+  const g = () => db.raw.prepare('SELECT * FROM giveaways').get();
+  await bot.handleUpdate(msg(ADMIN, '/new'));
+  for (const id of [950, 951]) await bot.handleUpdate(cb(id, 'join:1'));
+  await bot.handleUpdate(msg(ADMIN, '/draw'));
+  const draft = last(tg, 'sendMessage', ADMIN);
+  assert.match(draft.text, /Итоги новогоднего конкурса/);
+  assert.ok(draft.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === 'a:rtext'));
+
+  await bot.handleUpdate(cb(ADMIN, 'a:rtext'));
+  // слишком длинный текст к фото вместе со списком не влезает в подпись
+  await bot.handleUpdate({ message: { message_id: 9, chat: { id: ADMIN, type: 'private' }, from: { id: ADMIN }, photo: [{ file_id: 'r1' }], caption: 'y'.repeat(1000) } });
+  assert.match(last(tg, 'sendMessage', ADMIN).text, /Сократи свой текст/);
+  assert.equal(g().result_media_id, null);
+
+  await bot.handleUpdate({ message: { message_id: 9, chat: { id: ADMIN, type: 'private' }, from: { id: ADMIN }, photo: [{ file_id: 'r1' }],
+    caption: 'Футболки едут к победителям!', caption_entities: [{ type: 'bold', offset: 0, length: 8 }] } });
+  assert.equal(g().result_text, '<b>Футболки</b> едут к победителям!');
+  const d2 = last(tg, 'sendPhoto', ADMIN);
+  assert.equal(d2.photo, 'r1');
+  assert.match(d2.caption, /^<b>Футболки<\/b> едут к победителям!\n\nУчастников: <b>2<\/b>/);
+  assert.ok(!/Итоги новогоднего/.test(d2.caption));
+  assert.equal(last(tg, 'sendPhoto', '@podval'), undefined);
+
+  await bot.handleUpdate(cb(ADMIN, 'pub:1'));
+  const post = last(tg, 'sendPhoto', '@podval');
+  assert.equal(post.caption, d2.caption);
+  assert.equal(post.reply_parameters.message_id, g().post_message_id);
+  assert.equal(g().status, 'drawn');
+});
+
+test('итоги: сброс своего текста возвращает стандартный', async () => {
+  const { bot, tg, db } = setup([960]);
+  await bot.handleUpdate(msg(ADMIN, '/new'));
+  await bot.handleUpdate(cb(960, 'join:1'));
+  await bot.handleUpdate(msg(ADMIN, '/draw'));
+  await bot.handleUpdate(cb(ADMIN, 'a:rtext'));
+  await bot.handleUpdate(msg(ADMIN, 'Свой заголовок'));
+  assert.match(last(tg, 'sendMessage', ADMIN).text, /^Свой заголовок\n\nУчастников/);
+  await bot.handleUpdate(cb(ADMIN, 'a:set:rtext:-'));
+  assert.equal(db.raw.prepare('SELECT result_text FROM giveaways').get().result_text, null);
+  assert.match(last(tg, 'sendMessage', ADMIN).text, /Итоги новогоднего конкурса/);
 });
