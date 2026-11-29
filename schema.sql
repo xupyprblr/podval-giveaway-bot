@@ -1,7 +1,7 @@
 -- Схема D1 для бота конкурсов
 CREATE TABLE IF NOT EXISTS giveaways (
   id               INTEGER PRIMARY KEY AUTOINCREMENT,
-  status           TEXT    NOT NULL DEFAULT 'active', -- scheduled | active | closed | drawing | preview | drawn
+  status           TEXT    NOT NULL DEFAULT 'active', -- draft | scheduled | starting | active | closed | drawing | preview | drawn
   winners_count    INTEGER NOT NULL DEFAULT 3,
   starts_at        INTEGER,                           -- unix-время начала: публикация поста и старт приёма
   ends_at          INTEGER,                           -- unix-время окончания приёма заявок, NULL = до /close
@@ -31,4 +31,12 @@ CREATE TABLE IF NOT EXISTS winners (
   status       TEXT    NOT NULL DEFAULT 'pending',    -- pending | confirmed | rejected
   drawn_at     INTEGER NOT NULL,
   PRIMARY KEY (giveaway_id, user_id)
+);
+
+-- что бот ждёт от админа в ответ на вопрос панели (создаётся и ботом сам, если таблицы нет)
+CREATE TABLE IF NOT EXISTS admin_state (
+  user_id      INTEGER PRIMARY KEY,
+  awaiting     TEXT    NOT NULL,                      -- start | end | winners | text
+  giveaway_id  INTEGER,
+  created_at   INTEGER NOT NULL
 );

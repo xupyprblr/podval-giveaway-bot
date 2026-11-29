@@ -1,4 +1,4 @@
-// Логика бота: расписание конкурса, участие, проверка подписки, итоги по кнопке админа, перерозыгрыш.
+// Логика бота: панель админа с кнопками, расписание конкурса, участие, проверка подписки, итоги по кнопке админа, перерозыгрыш.
 import { isChannelMember } from './tg.js';
 import { shuffle } from './random.js';
 
@@ -44,6 +44,41 @@ export function formatDate(unix, tzOffsetMin) {
   const t = new Date(unix * 1000 + tzOffsetMin * 60000);
   const p = (n) => String(n).padStart(2, '0');
   return `${p(t.getUTCDate())}.${p(t.getUTCMonth() + 1)}.${t.getUTCFullYear()} ${p(t.getUTCHours())}:${p(t.getUTCMinutes())}`;
+}
+
+const ENTITY_TAGS = {
+  bold: ['<b>', '</b>'], italic: ['<i>', '</i>'], underline: ['<u>', '</u>'], strikethrough: ['<s>', '</s>'],
+  spoiler: ['<tg-spoiler>', '</tg-spoiler>'], code: ['<code>', '</code>'], pre: ['<pre>', '</pre>'],
+  blockquote: ['<blockquote>', '</blockquote>'], expandable_blockquote: ['<blockquote expandable>', '</blockquote>'],
+};
+
+/** Текст сообщения Telegram с форматированием (entities) → HTML для parse_mode HTML. */
+export function entitiesToHtml(text, entities = []) {
+  const opens = new Map(), closes = new Map();
+  const add = (m, k, v) => { if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
+  entities.forEach((e, i) => {
+    let tag = ENTITY_TAGS[e.type];
+    if (e.type === 'text_link') tag = [`<a href="${esc(e.url)}">`, '</a>'];
+    if (e.type === 'text_mention' && e.user) tag = [`<a href="tg://user?id=${Number(e.user.id)}">`, '</a>'];
+    if (!tag) return;
+    add(opens, e.offset, { i, tag: tag[0], end: e.offset + e.length });
+    add(closes, e.offset + e.length, { i, tag: tag[1] });
+  });
+  let out = '';
+  const stack = [];
+  for (let pos = 0; pos <= text.length; pos++) {
+    for (const cl of (closes.get(pos) || []).sort((a, b) => stack.lastIndexOf(b.i) - stack.lastIndexOf(a.i))) {
+      out += cl.tag;
+      stack.splice(stack.lastIndexOf(cl.i), 1);
+    }
+    for (const op of (opens.get(pos) || []).sort((a, b) => b.end - a.end)) { out += op.tag; stack.push(op.i); }
+    if (pos < text.length) out += esc(text[pos]);
+  }
+  // сущность за концом текста (битые offset) — закрываем, чтобы HTML остался валидным
+  const tagOf = new Map();
+  for (const list of closes.values()) for (const cl of list) tagOf.set(cl.i, cl.tag);
+  while (stack.length) out += tagOf.get(stack.pop());
+  return out;
 }
 
 export function mention(p) {
@@ -130,7 +165,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
             .catch((e) => { if (!/not modified/i.test(e.description || '')) throw e; })
         : send(chatId, text, extra);
 
-    if (!g) return reply('Сейчас нет активного конкурса. Следи за каналом 🙂');
+    if (!g || ['draft', 'starting'].includes(g.status)) return reply('Сейчас нет активного конкурса. Следи за каналом 🙂');
     const p = await q.participant(g.id, user.id);
     if (p) return reply(doneText(g, p));
     if (g.status === 'scheduled') return reply(`Конкурс начнётся ${fmt(g.starts_at)}. Следи за каналом 🙂`);
@@ -289,6 +324,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
 
   // ---------- админка ----------
   const HELP = `<b>Команды админа</b> (время ${tzLabel()})
+/menu — панель конкурса с кнопками (то же, что /start)
 /new [НАЧАЛО] [ОКОНЧАНИЕ] — создать конкурс. Даты в виде ДД.ММ.ГГГГ ЧЧ:ММ. Без дат: старт сейчас, приём до /close. Одна дата: старт сейчас, это окончание. Со второй строки можно дать свой текст поста.
 /begin ДАТА — перенести начало (пока конкурс не начался). /begin без даты — начать сейчас
 /end ДАТА — сменить окончание приёма заявок
@@ -318,7 +354,12 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
   async function adminCommand(msg, cmd, arg, rest) {
     const chat = msg.chat.id;
     switch (cmd) {
-      case '/help': case '/start': return send(chat, HELP);
+      case '/help': return send(chat, HELP);
+      case '/start': case '/menu': case '/panel': {
+        await clearState(msg.from.id);
+        const p = await panel(await q.current());
+        return send(chat, p.text, { reply_markup: p.reply_markup });
+      }
       case '/new': {
         if (await q.current()) return send(chat, 'Уже есть незавершённый конкурс. Сначала подведи итоги (/draw, затем /publish).');
         const dates = parseDates(arg, c.tzOffsetMin);
@@ -341,8 +382,8 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
         const g = await q.current();
         if (!g || g.status !== 'scheduled') return send(chat, 'Нет запланированного конкурса: начало можно менять только до старта.');
         if (!arg) {
-          try { await startGiveaway(g); } catch (e) { return send(chat, `Не получилось опубликовать в канал: ${esc(e.message)}`); }
-          return send(chat, `✅ Конкурс #${g.id} начался, пост в канале.`);
+          const r = await launchNow(g);
+          return send(chat, r.error ? esc(r.error) : `✅ Конкурс #${g.id} начался, пост в канале.`);
         }
         const t = parseDate(arg, c.tzOffsetMin);
         if (!t || t <= now()) return send(chat, 'Нужна будущая дата. Пример: /begin 01.12.2026 12:00');
@@ -416,6 +457,248 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     }
   }
 
+  /** Запуск прямо сейчас из черновика или расписания. Статус starting защищает от двойного поста. */
+  async function launchNow(g, keepStart = false) {
+    const t = keepStart ? g.starts_at : now();
+    const lock = await db.prepare("UPDATE giveaways SET status = 'starting', starts_at = ? WHERE id = ? AND status IN ('draft','scheduled')").bind(t, g.id).run();
+    if (!lock.meta?.changes) return { error: 'Конкурс уже запущен.' };
+    try {
+      await startGiveaway({ ...g, starts_at: t });
+      return {};
+    } catch (e) {
+      await db.prepare('UPDATE giveaways SET status = ?, starts_at = ? WHERE id = ?').bind(g.status, g.starts_at, g.id).run();
+      return { error: `Не получилось опубликовать в канал: ${e.message}. Проверь, что бот админ канала с правом публикации.` };
+    }
+  }
+
+  // ---------- панель админа: кнопки и вопросы ----------
+  const btn = (text, data) => ({ text, callback_data: data });
+  const kb = (rows) => ({ inline_keyboard: rows });
+  const edit = (chat, mid, text, markup) =>
+    tg.call('editMessageText', { chat_id: chat, message_id: mid, text, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: markup })
+      .catch((e) => { if (!/not modified/i.test(e.description || '')) throw e; });
+
+  // что бот ждёт от админа текстом (переживает перезапуск Worker'а)
+  const ensureState = () => db.prepare(
+    'CREATE TABLE IF NOT EXISTS admin_state (user_id INTEGER PRIMARY KEY, awaiting TEXT NOT NULL, giveaway_id INTEGER, created_at INTEGER NOT NULL)').run();
+  async function getState(uid) {
+    await ensureState();
+    return db.prepare('SELECT * FROM admin_state WHERE user_id = ?').bind(uid).first();
+  }
+  async function setState(uid, awaiting, gid) {
+    await ensureState();
+    await db.prepare('INSERT OR REPLACE INTO admin_state (user_id, awaiting, giveaway_id, created_at) VALUES (?, ?, ?, ?)').bind(uid, awaiting, gid, now()).run();
+  }
+  async function clearState(uid) {
+    await ensureState();
+    await db.prepare('DELETE FROM admin_state WHERE user_id = ?').bind(uid).run();
+  }
+
+  /** «31.12.2026 20:00», «31.12 20:00», «31.12», «20:00», «сейчас» → unix. Без года: ближайшая будущая дата. */
+  function parseUserDate(text) {
+    const s = String(text ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (s === 'сейчас') return now();
+    const full = parseDate(s, c.tzOffsetMin);
+    if (full) return full;
+    const local = new Date((now() + c.tzOffsetMin * 60) * 1000);
+    const y = local.getUTCFullYear();
+    let m = /^(\d{1,2}):(\d{2})$/.exec(s);
+    if (m) {
+      const day = `${local.getUTCDate()}.${local.getUTCMonth() + 1}.${y} ${m[1]}:${m[2]}`;
+      const t = parseDate(day, c.tzOffsetMin);
+      return t && t <= now() ? t + 86400 : t;
+    }
+    m = /^(\d{1,2})\.(\d{1,2})(?: (\d{1,2}):(\d{2}))?$/.exec(s);
+    if (!m) return null;
+    const make = (year) => parseDate(`${m[1]}.${m[2]}.${year}${m[3] ? ` ${m[3]}:${m[4]}` : ''}`, c.tzOffsetMin);
+    const t = make(y);
+    return t && t <= now() ? make(y + 1) : t;
+  }
+
+  const STATUS = {
+    draft: '📝 черновик, в канале ещё нет', scheduled: '🗓 запланирован', starting: '⏳ публикуется', active: '🟢 идёт приём заявок',
+    closed: '🔒 приём закрыт', drawing: '⏳ выбираю победителей', preview: '👀 победители выбраны, итоги не опубликованы', drawn: '🏁 итоги опубликованы',
+  };
+  const PRE = ['draft', 'scheduled'];
+  const OPEN = ['draft', 'scheduled', 'active', 'closed'];
+
+  async function panel(g) {
+    if (!g) {
+      return {
+        text: '<b>Панель конкурса</b>\n\nСейчас конкурса нет. Создай черновик, настрой его кнопками и запусти.',
+        reply_markup: kb([[btn('➕ Новый конкурс', 'a:new')], [btn('❓ Команды', 'a:help')]]),
+      };
+    }
+    const n = await q.count(g.id);
+    const lines = [
+      `<b>Конкурс #${g.id}</b> · ${STATUS[g.status] || g.status}`, '',
+      `🕐 Начало: <b>${g.starts_at ? fmt(g.starts_at) : 'сразу после запуска'}</b>`,
+      `🏁 Окончание: <b>${g.ends_at ? fmt(g.ends_at) : 'нет, закрою вручную'}</b>`,
+      `🏆 Победителей: <b>${g.winners_count}</b>`,
+      `📝 Текст поста: <b>${g.post_text ? 'свой' : 'стандартный'}</b>`,
+    ];
+    if (!PRE.includes(g.status)) lines.push(`👥 Участников: <b>${n}</b>`);
+    const rows = [];
+    if (PRE.includes(g.status)) rows.push([btn('🕐 Начало', 'a:start'), btn('🏁 Окончание', 'a:end')]);
+    else if (OPEN.includes(g.status)) rows.push([btn('🏁 Окончание', 'a:end')]);
+    if (PRE.includes(g.status)) rows.push([btn('🏆 Победителей', 'a:winners'), btn('📝 Текст поста', 'a:text')]);
+    else if (OPEN.includes(g.status)) rows.push([btn('🏆 Победителей', 'a:winners')]);
+    if (PRE.includes(g.status)) rows.push([btn('👁 Как будет выглядеть пост', 'a:preview')]);
+    if (g.status === 'draft') rows.push([btn('🚀 Запустить', 'a:launch')], [btn('🗑 Удалить черновик', 'a:delask')]);
+    if (g.status === 'scheduled') rows.push([btn('▶️ Начать сейчас', 'a:now')], [btn('🗑 Отменить конкурс', 'a:delask')]);
+    if (g.status === 'active') rows.push([btn('🔒 Закрыть приём', 'a:close')], [btn('🎲 Выбрать победителей', 'a:drawask')]);
+    if (g.status === 'closed') rows.push([btn('🔓 Открыть приём', 'a:open')], [btn('🎲 Выбрать победителей', `draw:${g.id}`)]);
+    if (g.status === 'preview') rows.push([btn('📝 Показать черновик итогов', `draw:${g.id}`)], [btn('📢 Опубликовать итоги', `pub:${g.id}`)]);
+    if (g.status === 'drawn') rows.push([btn('➕ Новый конкурс', 'a:new')]);
+    if (n) rows.push([btn('📊 Участники (CSV)', 'a:export')]);
+    rows.push([btn('🔄 Обновить', 'a:panel'), btn('❓ Команды', 'a:help')]);
+    return { text: lines.join('\n'), reply_markup: kb(rows) };
+  }
+
+  /** Меняет настройку. raw = null значит «сбросить» (начать сразу, без окончания, стандартный текст). Возвращает текст ошибки или null. */
+  async function applySetting(g, key, raw) {
+    if (key === 'start') {
+      if (!PRE.includes(g.status)) return 'Конкурс уже начался, начало не поменять.';
+      if (raw === null && g.status === 'scheduled') return 'Чтобы начать сейчас, нажми «Начать сейчас».';
+      const t = raw === null ? null : parseUserDate(raw);
+      if (raw !== null && (!t || t <= now())) return 'Не понял дату или она в прошлом. Пример: 01.12 12:00';
+      if (t && g.ends_at && t >= g.ends_at) return 'Начало должно быть раньше окончания.';
+      await db.prepare('UPDATE giveaways SET starts_at = ? WHERE id = ?').bind(t, g.id).run();
+      return null;
+    }
+    if (key === 'end') {
+      if (!OPEN.includes(g.status)) return 'Приём заявок уже завершён.';
+      const t = raw === null ? null : parseUserDate(raw);
+      if (raw !== null && (!t || t <= Math.max(now(), g.starts_at || 0))) return 'Не понял дату, или она в прошлом, или раньше начала. Пример: 31.12 20:00';
+      const status = g.status === 'closed' && t ? 'active' : g.status;
+      await db.prepare('UPDATE giveaways SET ends_at = ?, status = ? WHERE id = ?').bind(t, status, g.id).run();
+      if (status !== g.status) await refreshPost({ ...g, status }).catch(() => {});
+      return null;
+    }
+    if (key === 'winners') {
+      if (!OPEN.includes(g.status)) return 'Победители уже выбраны.';
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 1 || n > 100) return 'Нужно целое число от 1 до 100.';
+      await db.prepare('UPDATE giveaways SET winners_count = ? WHERE id = ?').bind(n, g.id).run();
+      return null;
+    }
+    if (key === 'text') {
+      if (!PRE.includes(g.status)) return 'Пост уже опубликован, текст не поменять.';
+      await db.prepare('UPDATE giveaways SET post_text = ? WHERE id = ?').bind(raw || null, g.id).run();
+      return null;
+    }
+    return 'Неизвестная настройка.';
+  }
+
+  const QUESTIONS = {
+    start: () => [`🕐 <b>Когда начать конкурс?</b>\n\nПришли дату и время (${tzLabel()}), например <code>01.12 12:00</code> или <code>01.12.2026 12:00</code>. В этот момент пост сам выйдет в канал.`,
+      [[btn('⚡ Сразу при запуске', 'a:set:start:-')]]],
+    end: () => [`🏁 <b>Когда закончить приём заявок?</b>\n\nПришли дату и время (${tzLabel()}), например <code>31.12 20:00</code>. В этот момент приём закроется и я пришлю кнопку выбора победителей.`,
+      [[btn('Без даты, закрою вручную', 'a:set:end:-')]]],
+    winners: () => ['🏆 <b>Сколько победителей?</b>\n\nНажми кнопку или пришли число от 1 до 100.',
+      [[1, 2, 3, 5, 10].map((n) => btn(String(n), `a:set:winners:${n}`))]],
+    text: () => ['📝 <b>Пришли текст поста конкурса.</b>\n\nМожно с форматированием Telegram (жирный, курсив, ссылки). Кнопку «Участвовать» бот добавит сам. Условия участия лучше перечислить в тексте.',
+      [[btn('Стандартный текст', 'a:set:text:-')]]],
+  };
+
+  /** Нажатие кнопки панели. Возвращает текст всплывашки или null. */
+  async function adminAction(cb, action, key, value) {
+    const chat = cb.message?.chat?.id;
+    const mid = cb.message?.message_id;
+    const uid = cb.from.id;
+    const showPanel = async () => {
+      const p = await panel(await q.current());
+      await edit(chat, mid, p.text, p.reply_markup);
+    };
+    if (action === 'panel') { await clearState(uid); await showPanel(); return null; }
+    if (action === 'help') { await edit(chat, mid, HELP, kb([[btn('⬅️ Назад', 'a:panel')]])); return null; }
+
+    let g = await q.current();
+    if (action === 'new') {
+      if (g) { await showPanel(); return 'Уже есть незавершённый конкурс.'; }
+      await db.prepare("INSERT INTO giveaways (status, winners_count, created_at) VALUES ('draft', ?, ?)").bind(c.winnersCount, now()).run();
+      await showPanel();
+      return 'Черновик создан. Настрой и нажми «Запустить».';
+    }
+    if (!g) { await showPanel(); return 'Конкурса нет.'; }
+
+    if (QUESTIONS[action]) {
+      if (action === 'start' && !PRE.includes(g.status)) return 'Конкурс уже начался.';
+      const [text, rows] = QUESTIONS[action]();
+      const extra = action === 'start' && g.status !== 'draft' ? [] : rows;
+      await setState(uid, action, g.id);
+      await edit(chat, mid, text, kb([...extra, [btn('✖️ Отмена', 'a:panel')]]));
+      return null;
+    }
+    if (action === 'set') {
+      const err = await applySetting(g, key, value === '-' ? null : value);
+      if (err) return err;
+      await clearState(uid);
+      await showPanel();
+      return 'Сохранено';
+    }
+    if (action === 'preview') {
+      await send(chat, g.post_text || defaultPost(g), { reply_markup: postMarkup({ ...g, status: 'active' }, 0) });
+      await send(chat, '☝️ Так пост будет выглядеть в канале.');
+      const p = await panel(g);
+      await send(chat, p.text, { reply_markup: p.reply_markup });
+      return null;
+    }
+    if (action === 'launch' || action === 'now') {
+      if (!PRE.includes(g.status)) { await showPanel(); return 'Конкурс уже запущен.'; }
+      if (g.ends_at && g.ends_at <= now()) return 'Окончание уже прошло, поменяй его.';
+      if (action === 'launch' && g.starts_at && g.starts_at > now()) {
+        await db.prepare("UPDATE giveaways SET status = 'scheduled' WHERE id = ? AND status = 'draft'").bind(g.id).run();
+        await showPanel();
+        return `Запланировано: пост выйдет ${fmt(g.starts_at)}`;
+      }
+      const r = await launchNow(g);
+      await showPanel();
+      return r.error || 'Пост опубликован в канале, приём заявок открыт';
+    }
+    if (action === 'delask') {
+      await edit(chat, mid, `Удалить конкурс #${g.id}? Пост в канал ещё не выходил, участников нет.`,
+        kb([[btn('🗑 Да, удалить', 'a:del'), btn('✖️ Нет', 'a:panel')]]));
+      return null;
+    }
+    if (action === 'del') {
+      await db.prepare("DELETE FROM giveaways WHERE id = ? AND status IN ('draft','scheduled')").bind(g.id).run();
+      await showPanel();
+      return 'Удалено';
+    }
+    if (action === 'drawask') {
+      await edit(chat, mid, `Приём заявок ещё идёт (участников: ${await q.count(g.id)}). Выбрать победителей сейчас? Приём закроется, а в канал ничего не уйдёт, пока не нажмёшь «Опубликовать».`,
+        kb([[btn('🎲 Да, выбрать', `draw:${g.id}`), btn('✖️ Нет', 'a:panel')]]));
+      return null;
+    }
+    if (action === 'close' || action === 'open' || action === 'export') {
+      await adminCommand({ chat: { id: chat }, from: cb.from }, '/' + action, '', '');
+      if (action !== 'export') await showPanel();
+      return null;
+    }
+    return null;
+  }
+
+  /** Текстовый ответ админа на вопрос панели. */
+  async function adminAnswer(msg, st) {
+    const chat = msg.chat.id;
+    const g = await q.current();
+    if (!g || g.id !== st.giveaway_id) {
+      await clearState(msg.from.id);
+      const p = await panel(g);
+      return send(chat, p.text, { reply_markup: p.reply_markup });
+    }
+    const raw = st.awaiting === 'text'
+      ? entitiesToHtml(msg.text || msg.caption || '', msg.entities || msg.caption_entities || []).trim()
+      : String(msg.text || '').trim();
+    if (!raw) return send(chat, 'Пришли ответ текстом.', { reply_markup: kb([[btn('✖️ Отмена', 'a:panel')]]) });
+    const err = await applySetting(g, st.awaiting, raw);
+    if (err) return send(chat, `${esc(err)}\nПопробуй ещё раз.`, { reply_markup: kb([[btn('✖️ Отмена', 'a:panel')]]) });
+    await clearState(msg.from.id);
+    const p = await panel(await q.giveaway(g.id));
+    return send(chat, `✅ Сохранил.\n\n${p.text}`, { reply_markup: p.reply_markup });
+  }
+
   // ---------- сообщения от победителей ----------
   async function winnerMessage(msg) {
     const w = await q.activeWin(msg.from.id);
@@ -446,7 +729,14 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
 
     if (cmd === '/myid') return send(msg.chat.id, `Твой id: <code>${msg.from.id}</code>`);
     if (cmd === '/start' && /^g\d+$/.test(arg)) return openGiveaway(msg.chat.id, msg.from, Number(arg.slice(1)));
-    if (isAdmin(msg.from.id) && cmd) return adminCommand(msg, cmd, arg, rest);
+    if (isAdmin(msg.from.id) && cmd) {
+      if (!['/start', '/menu', '/panel'].includes(cmd)) await clearState(msg.from.id);
+      return adminCommand(msg, cmd, arg, rest);
+    }
+    if (isAdmin(msg.from.id)) {
+      const st = await getState(msg.from.id);
+      if (st) return adminAnswer(msg, st);
+    }
     if (cmd === '/start') return openGiveaway(msg.chat.id, msg.from, null);
     if (await winnerMessage(msg)) return;
     return openGiveaway(msg.chat.id, msg.from, null);
@@ -466,6 +756,10 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     if (kind === 'join') {
       const r = await join(chat, cb.from, Number(a), mid);
       return answer(r.alert || 'Готово!', !!r.alert);
+    }
+    if (kind === 'a' && isAdmin(cb.from.id)) {
+      const alert = await adminAction(cb, a, b, String(cb.data).split(':').slice(3).join(':'));
+      return answer(alert || '', false);
     }
     if (kind === 'draw' && isAdmin(cb.from.id)) {
       const r = await draw(Number(a));
@@ -505,11 +799,10 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     if (!g) return;
     if (g.status === 'scheduled') {
       if (g.starts_at > now()) return;
-      try {
-        await startGiveaway(g);
-      } catch (e) {
-        const late = now() - g.starts_at;
-        if (late < 60 || late % 3600 < 60) await notifyAdmins(`⚠️ Не получилось опубликовать конкурс #${g.id}: ${esc(e.message)}. Проверь права бота в канале, попробую снова.`);
+      const r = await launchNow(g, true);
+      const late = now() - g.starts_at;
+      if (r.error && r.error !== 'Конкурс уже запущен.' && (late < 60 || late % 3600 < 60)) {
+        await notifyAdmins(`⚠️ Конкурс #${g.id}: ${esc(r.error)} Попробую снова.`);
       }
       return;
     }
