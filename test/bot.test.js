@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { createBot, parseDate, formatDate } from '../src/bot.js';
+import { createBot, parseDate, formatDate, entitiesToHtml } from '../src/bot.js';
 import { randomInt, shuffle } from '../src/random.js';
 import { TgError } from '../src/tg.js';
 
@@ -283,4 +283,92 @@ test('экспорт CSV', async () => {
   await bot.handleUpdate(cb(400, 'join:1'));
   await bot.handleUpdate(msg(ADMIN, '/export'));
   assert.match(last(tg, 'sendDocument').content, /"1","400"/);
+});
+
+test('форматирование Telegram → HTML', () => {
+  assert.equal(entitiesToHtml('a<b> жирный курсив', [{ type: 'bold', offset: 5, length: 13 }, { type: 'italic', offset: 12, length: 6 }]),
+    'a&lt;b&gt; <b>жирный <i>курсив</i></b>');
+  assert.equal(entitiesToHtml('сайт', [{ type: 'text_link', offset: 0, length: 4, url: 'https://x.ru/?a=1&b=2' }]),
+    '<a href="https://x.ru/?a=1&amp;b=2">сайт</a>');
+  assert.equal(entitiesToHtml('без', []), 'без');
+});
+
+test('панель: настройка конкурса кнопками и ответами', async () => {
+  const { bot, tg, db, setNow } = setup([700]);
+  const g = () => db.raw.prepare('SELECT * FROM giveaways').get();
+  const lastAdmin = () => [...tg.calls].reverse().find((c) => (c.method === 'sendMessage' || c.method === 'editMessageText') && c.chat_id === ADMIN);
+  const buttons = () => lastAdmin().reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+
+  await bot.handleUpdate(msg(ADMIN, '/start'));
+  assert.match(lastAdmin().text, /конкурса нет/);
+  assert.ok(buttons().includes('a:new'));
+  await bot.handleUpdate(cb(7, 'a:new')); // не админ
+  assert.equal(g(), undefined);
+
+  await bot.handleUpdate(cb(ADMIN, 'a:new'));
+  assert.equal(g().status, 'draft');
+  assert.ok(buttons().includes('a:launch'));
+  // пока черновик, участникам конкурса не видно
+  await bot.handleUpdate(msg(700, '/start'));
+  assert.match(last(tg, 'sendMessage', 700).text, /нет активного/);
+
+  await bot.handleUpdate(cb(ADMIN, 'a:start'));
+  assert.match(lastAdmin().text, /Когда начать/);
+  await bot.handleUpdate(msg(ADMIN, 'завтра'));
+  assert.match(lastAdmin().text, /Не понял/);
+  await bot.handleUpdate(msg(ADMIN, '02.12 10:00'));
+  assert.match(lastAdmin().text, /Сохранил/);
+  assert.equal(formatDate(g().starts_at, 180), '02.12.2026 10:00');
+
+  await bot.handleUpdate(cb(ADMIN, 'a:end'));
+  await bot.handleUpdate(msg(ADMIN, '31.12 20:00'));
+  assert.equal(formatDate(g().ends_at, 180), '31.12.2026 20:00');
+
+  await bot.handleUpdate(cb(ADMIN, 'a:winners'));
+  await bot.handleUpdate(cb(ADMIN, 'a:set:winners:5'));
+  assert.equal(g().winners_count, 5);
+
+  await bot.handleUpdate(cb(ADMIN, 'a:text'));
+  await bot.handleUpdate({ message: { message_id: 6, chat: { id: ADMIN, type: 'private' }, from: { id: ADMIN }, text: 'Розыгрыш футболок!', entities: [{ type: 'bold', offset: 0, length: 8 }] } });
+  assert.equal(g().post_text, '<b>Розыгрыш</b> футболок!');
+
+  // обычный текст после сохранения уже не считается ответом
+  await bot.handleUpdate(msg(ADMIN, '03.12 10:00'));
+  assert.equal(formatDate(g().starts_at, 180), '02.12.2026 10:00');
+
+  await bot.handleUpdate(cb(ADMIN, 'a:preview'));
+  assert.ok(tg.calls.some((c) => c.method === 'sendMessage' && c.chat_id === ADMIN && c.text === '<b>Розыгрыш</b> футболок!'));
+  assert.equal(last(tg, 'sendMessage', '@podval'), undefined);
+
+  await bot.handleUpdate(cb(ADMIN, 'a:launch'));
+  assert.equal(g().status, 'scheduled');
+  assert.equal(last(tg, 'sendMessage', '@podval'), undefined);
+
+  setNow(parseDate('02.12.2026 10:00', 180));
+  await bot.tick();
+  assert.equal(g().status, 'active');
+  assert.equal(last(tg, 'sendMessage', '@podval').text, '<b>Розыгрыш</b> футболок!');
+  await bot.tick();
+  assert.equal(tg.calls.filter((c) => c.method === 'sendMessage' && c.chat_id === '@podval').length, 1);
+
+  await bot.handleUpdate(cb(700, 'join:1'));
+  await bot.handleUpdate(cb(ADMIN, 'a:panel'));
+  assert.match(lastAdmin().text, /Участников: <b>1<\/b>/);
+  assert.ok(buttons().includes('a:drawask'));
+  assert.ok(!buttons().includes('a:start'));
+});
+
+test('панель: запуск сразу и удаление черновика', async () => {
+  const { bot, tg, db } = setup();
+  await bot.handleUpdate(cb(ADMIN, 'a:new'));
+  await bot.handleUpdate(cb(ADMIN, 'a:delask'));
+  await bot.handleUpdate(cb(ADMIN, 'a:del'));
+  assert.equal(db.raw.prepare('SELECT COUNT(*) n FROM giveaways').get().n, 0);
+
+  await bot.handleUpdate(cb(ADMIN, 'a:new'));
+  await bot.handleUpdate(cb(ADMIN, 'a:launch'));
+  await bot.handleUpdate(cb(ADMIN, 'a:launch')); // двойное нажатие не даёт второй пост
+  assert.equal(db.raw.prepare('SELECT status FROM giveaways').get().status, 'active');
+  assert.equal(tg.calls.filter((c) => c.method === 'sendMessage' && c.chat_id === '@podval').length, 1);
+  assert.match(last(tg, 'sendMessage', '@podval').text, /до объявления итогов/);
 });
