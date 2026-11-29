@@ -86,6 +86,28 @@ export function mention(p) {
   return `<a href="tg://user?id=${Number(p.user_id)}">${esc(p.first_name || 'участник')}</a>`;
 }
 
+// Новые таблицы и колонки поверх уже созданной базы. Повторный запуск безопасен.
+const MIGRATIONS = [
+  'ALTER TABLE giveaways ADD COLUMN channel_id TEXT',
+  'ALTER TABLE giveaways ADD COLUMN channel_title TEXT',
+  'ALTER TABLE giveaways ADD COLUMN channel_url TEXT',
+  `CREATE TABLE IF NOT EXISTS channels (chat_id TEXT PRIMARY KEY, title TEXT, username TEXT, url TEXT,
+     is_admin INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS admin_state (user_id INTEGER PRIMARY KEY, awaiting TEXT NOT NULL,
+     giveaway_id INTEGER, created_at INTEGER NOT NULL)`,
+];
+const migrated = new WeakMap();
+export function ensureSchema(db) {
+  if (!migrated.has(db)) {
+    migrated.set(db, (async () => {
+      for (const sql of MIGRATIONS) {
+        try { await db.prepare(sql).run(); } catch (e) { if (!/duplicate column/i.test(String(e.message || e))) throw e; }
+      }
+    })().catch((e) => { migrated.delete(db); throw e; }));
+  }
+  return migrated.get(db);
+}
+
 export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 1000) }) {
   const c = config;
   const isAdmin = (id) => c.admins.includes(Number(id));
@@ -95,6 +117,10 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     for (const a of c.admins) await send(a, text, extra).catch(() => {});
   };
   const tzLabel = () => (c.tzOffsetMin === 180 ? 'МСК' : `UTC${c.tzOffsetMin >= 0 ? '+' : ''}${c.tzOffsetMin / 60}`);
+  // канал конкурса: свой у каждого конкурса, иначе канал по умолчанию из настроек
+  const chId = (g) => g?.channel_id || c.channelId;
+  const chUrl = (g) => g?.channel_url || c.channelUrl;
+  const chTitle = (g) => g?.channel_title || c.channelId;
   const fmt = (t) => `${formatDate(t, c.tzOffsetMin)} ${tzLabel()}`;
   const until = (g) => (g.ends_at ? `до ${fmt(g.ends_at)}` : 'до объявления итогов');
 
@@ -120,8 +146,8 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
 
   // ---------- кнопка под постом ----------
   function postMarkup(g, n) {
-    if (g.status === 'drawn') return { inline_keyboard: [[{ text: '🏁 Итоги подведены', url: c.channelUrl }]] };
-    if (g.status !== 'active') return { inline_keyboard: [[{ text: `🔒 Приём закрыт · ${n}`, url: c.channelUrl }]] };
+    if (g.status === 'drawn') return { inline_keyboard: [[{ text: '🏁 Итоги подведены', url: chUrl(g) }]] };
+    if (g.status !== 'active') return { inline_keyboard: [[{ text: `🔒 Приём закрыт · ${n}`, url: chUrl(g) }]] };
     return { inline_keyboard: [[{ text: `🎁 Участвовать · ${n}`, url: `https://t.me/${c.botUsername}?start=g${g.id}` }]] };
   }
 
@@ -132,7 +158,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     const key = g.status === 'active' ? n : g.status === 'drawn' ? -999999 : -100000 - n;
     if (key === g.counter_shown) return;
     try {
-      await tg.call('editMessageReplyMarkup', { chat_id: c.channelId, message_id: g.post_message_id, reply_markup: postMarkup(g, n) });
+      await tg.call('editMessageReplyMarkup', { chat_id: chId(g), message_id: g.post_message_id, reply_markup: postMarkup(g, n) });
     } catch (e) {
       if (!/not modified/i.test(e.description || '')) throw e;
     }
@@ -144,7 +170,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     if (step === 'tg') {
       return {
         text: `🎄 <b>Новогодний конкурс Подвального акробата</b>\n\nРазыгрываем ${g.winners_count} × ${esc(c.prize)}. Приём заявок: <b>${until(g)}</b>.\n\n<b>Шаг 1 из 2.</b> Подпишись на Telegram-канал и нажми «Проверить».`,
-        reply_markup: { inline_keyboard: [[{ text: '📢 Открыть канал', url: c.channelUrl }], [{ text: '✅ Проверить', callback_data: `chk:${g.id}` }]] },
+        reply_markup: { inline_keyboard: [[{ text: '📢 Открыть канал', url: chUrl(g) }], [{ text: '✅ Проверить', callback_data: `chk:${g.id}` }]] },
       };
     }
     return {
@@ -171,7 +197,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     if (g.status === 'scheduled') return reply(`Конкурс начнётся ${fmt(g.starts_at)}. Следи за каналом 🙂`);
     if (g.status !== 'active') return reply('Приём заявок в этом конкурсе уже закрыт.');
 
-    const member = await isChannelMember(tg, c.channelId, user.id);
+    const member = await isChannelMember(tg, chId(g), user.id);
     const s = stepScreen(g, member ? 'yt' : 'tg');
     return reply(s.text, { reply_markup: s.reply_markup });
   }
@@ -183,7 +209,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     }
     let p = await q.participant(g.id, user.id);
     if (!p) {
-      if (!(await isChannelMember(tg, c.channelId, user.id))) {
+      if (!(await isChannelMember(tg, chId(g), user.id))) {
         const s = stepScreen(g, 'tg');
         await tg.call('editMessageText', { chat_id: chatId, message_id: messageId, text: s.text, parse_mode: 'HTML', reply_markup: s.reply_markup }).catch(() => {});
         return { alert: 'Не вижу подписки на Telegram-канал. Подпишись и попробуй ещё раз.' };
@@ -210,7 +236,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     const picked = [];
     for (const p of shuffle(pool)) {
       if (picked.length >= need) break;
-      if (await isChannelMember(tg, c.channelId, p.user_id)) picked.push(p);
+      if (await isChannelMember(tg, chId(g), p.user_id)) picked.push(p);
       else await db.prepare('UPDATE participants SET left_channel = 1 WHERE giveaway_id = ? AND user_id = ?').bind(g.id, p.user_id).run();
     }
     return picked;
@@ -289,7 +315,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     const { text, ws } = await resultText(g);
     let post;
     try {
-      post = await send(c.channelId, text, g.post_message_id ? { reply_parameters: { message_id: g.post_message_id, allow_sending_without_reply: true } } : {});
+      post = await send(chId(g), text, g.post_message_id ? { reply_parameters: { message_id: g.post_message_id, allow_sending_without_reply: true } } : {});
     } catch (e) {
       await db.prepare("UPDATE giveaways SET status = 'preview' WHERE id = ?").bind(g.id).run();
       return { error: `Не получилось опубликовать: ${e.message}` };
@@ -316,7 +342,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     }
     await db.prepare('INSERT INTO winners (giveaway_id, user_id, place, status, drawn_at) VALUES (?, ?, ?, ?, ?)')
       .bind(g.id, p.user_id, place, 'pending', now()).run();
-    await send(c.channelId, `🔁 <b>Перерозыгрыш, место ${place}.</b> Новый победитель: ${mention(p)} (№${p.number}). Бот написал тебе в личку!`);
+    await send(chId(g), `🔁 <b>Перерозыгрыш, место ${place}.</b> Новый победитель: ${mention(p)} (№${p.number}). Бот написал тебе в личку!`);
     await congratulate(g, p, place);
     await notifyAdmins(`🔁 Место ${place}: ${mention(old)} → ${mention(p)} (№${p.number}).`);
     return { picked: p };
@@ -344,7 +370,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
 
   /** Публикует пост конкурса в канал и открывает приём. */
   async function startGiveaway(g) {
-    const post = await send(c.channelId, g.post_text || defaultPost(g), { reply_markup: postMarkup({ ...g, status: 'active' }, 0) });
+    const post = await send(chId(g), g.post_text || defaultPost(g), { reply_markup: postMarkup({ ...g, status: 'active' }, 0) });
     await db.prepare("UPDATE giveaways SET status = 'active', post_message_id = ?, counter_shown = 0 WHERE id = ?").bind(post.message_id, g.id).run();
     return post;
   }
@@ -457,6 +483,57 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     }
   }
 
+  // ---------- каналы ----------
+  let me = null;
+  const botId = async () => (me ??= await tg.call('getMe')).id;
+
+  /** Проверяет, что бот админ канала с правом публикации, и запоминает канал. Возвращает строку channels или { error }. */
+  async function registerChannel(chatRef) {
+    let chat;
+    try {
+      chat = await tg.call('getChat', { chat_id: chatRef });
+    } catch {
+      return { error: 'Не нашёл такой канал. Если канал закрытый, перешли сюда любой пост из него.' };
+    }
+    if (chat.type !== 'channel') return { error: 'Это не канал.' };
+    let m;
+    try { m = await tg.call('getChatMember', { chat_id: chat.id, user_id: await botId() }); } catch { m = null; }
+    if (!m || m.status !== 'administrator' || m.can_post_messages === false) {
+      return { error: `Бот не админ канала «${chat.title}» или не может публиковать. Добавь его админом с правом публикации и редактирования сообщений.` };
+    }
+    let url = chat.username ? `https://t.me/${chat.username}` : chat.invite_link;
+    if (!url) url = await tg.call('exportChatInviteLink', { chat_id: chat.id }).catch(() => null);
+    if (!url) return { error: 'У закрытого канала нет ссылки-приглашения, а бот не может её создать. Дай боту право приглашать участников.' };
+    await ensureSchema(db);
+    await db.prepare(`INSERT INTO channels (chat_id, title, username, url, is_admin, updated_at) VALUES (?, ?, ?, ?, 1, ?)
+      ON CONFLICT(chat_id) DO UPDATE SET title = excluded.title, username = excluded.username, url = excluded.url, is_admin = 1, updated_at = excluded.updated_at`)
+      .bind(String(chat.id), chat.title || null, chat.username || null, url, now()).run();
+    return db.prepare('SELECT * FROM channels WHERE chat_id = ?').bind(String(chat.id)).first();
+  }
+
+  async function listChannels() {
+    await ensureSchema(db);
+    return (await db.prepare('SELECT * FROM channels WHERE is_admin = 1 ORDER BY updated_at DESC').all()).results;
+  }
+
+  /** Бота добавили в канал или убрали из админов. */
+  async function onMyChatMember(u) {
+    if (u.chat?.type !== 'channel') return;
+    const st = u.new_chat_member?.status;
+    if (st === 'administrator') {
+      const ch = await registerChannel(u.chat.id);
+      if (ch.error) return notifyAdmins(`⚠️ Бота добавили в канал «${esc(u.chat.title)}», но: ${esc(ch.error)}`);
+      return notifyAdmins(`📢 Бот стал админом канала «${esc(ch.title)}». Его можно выбрать в карточке конкурса: /menu → «📢 Канал».`);
+    }
+    await ensureSchema(db);
+    await db.prepare('UPDATE channels SET is_admin = 0, updated_at = ? WHERE chat_id = ?').bind(now(), String(u.chat.id)).run();
+    return notifyAdmins(`⚠️ Бот больше не админ канала «${esc(u.chat.title)}», публиковать туда не сможет.`);
+  }
+
+  /** Канал из пересланного поста (новый и старый формат Telegram). */
+  const forwardedChannel = (msg) =>
+    (msg.forward_origin?.type === 'channel' ? msg.forward_origin.chat : null) || (msg.forward_from_chat?.type === 'channel' ? msg.forward_from_chat : null);
+
   /** Запуск прямо сейчас из черновика или расписания. Статус starting защищает от двойного поста. */
   async function launchNow(g, keepStart = false) {
     const t = keepStart ? g.starts_at : now();
@@ -478,9 +555,8 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     tg.call('editMessageText', { chat_id: chat, message_id: mid, text, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: markup })
       .catch((e) => { if (!/not modified/i.test(e.description || '')) throw e; });
 
-  // что бот ждёт от админа текстом (переживает перезапуск Worker'а)
-  const ensureState = () => db.prepare(
-    'CREATE TABLE IF NOT EXISTS admin_state (user_id INTEGER PRIMARY KEY, awaiting TEXT NOT NULL, giveaway_id INTEGER, created_at INTEGER NOT NULL)').run();
+  // что бот ждёт от админа текстом (переживает перезапуск Worker'а); схема догоняется сама
+  const ensureState = () => ensureSchema(db);
   async function getState(uid) {
     await ensureState();
     return db.prepare('SELECT * FROM admin_state WHERE user_id = ?').bind(uid).first();
@@ -534,6 +610,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
       `<b>Конкурс #${g.id}</b> · ${STATUS[g.status] || g.status}`, '',
       `🕐 Начало: <b>${g.starts_at ? fmt(g.starts_at) : 'сразу после запуска'}</b>`,
       `🏁 Окончание: <b>${g.ends_at ? fmt(g.ends_at) : 'нет, закрою вручную'}</b>`,
+      `📢 Канал: <b>${esc(chTitle(g))}</b>`,
       `🏆 Победителей: <b>${g.winners_count}</b>`,
       `📝 Текст поста: <b>${g.post_text ? 'свой' : 'стандартный'}</b>`,
     ];
@@ -541,7 +618,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     const rows = [];
     if (PRE.includes(g.status)) rows.push([btn('🕐 Начало', 'a:start'), btn('🏁 Окончание', 'a:end')]);
     else if (OPEN.includes(g.status)) rows.push([btn('🏁 Окончание', 'a:end')]);
-    if (PRE.includes(g.status)) rows.push([btn('🏆 Победителей', 'a:winners'), btn('📝 Текст поста', 'a:text')]);
+    if (PRE.includes(g.status)) rows.push([btn('📢 Канал', 'a:channel'), btn('🏆 Победителей', 'a:winners')], [btn('📝 Текст поста', 'a:text')]);
     else if (OPEN.includes(g.status)) rows.push([btn('🏆 Победителей', 'a:winners')]);
     if (PRE.includes(g.status)) rows.push([btn('👁 Как будет выглядеть пост', 'a:preview')]);
     if (g.status === 'draft') rows.push([btn('🚀 Запустить', 'a:launch')], [btn('🗑 Удалить черновик', 'a:delask')]);
@@ -580,6 +657,17 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
       const n = Number(raw);
       if (!Number.isInteger(n) || n < 1 || n > 100) return 'Нужно целое число от 1 до 100.';
       await db.prepare('UPDATE giveaways SET winners_count = ? WHERE id = ?').bind(n, g.id).run();
+      return null;
+    }
+    if (key === 'channel') {
+      if (!PRE.includes(g.status)) return 'Пост уже опубликован, канал не поменять.';
+      if (raw === null) {
+        await db.prepare('UPDATE giveaways SET channel_id = NULL, channel_title = NULL, channel_url = NULL WHERE id = ?').bind(g.id).run();
+        return null;
+      }
+      const ch = typeof raw === 'object' ? raw : await registerChannel(/^-?\d+$/.test(raw) ? raw : '@' + String(raw).replace(/^(https?:\/\/)?t\.me\//, '').replace(/^@/, ''));
+      if (ch.error) return ch.error;
+      await db.prepare('UPDATE giveaways SET channel_id = ?, channel_title = ?, channel_url = ? WHERE id = ?').bind(ch.chat_id, ch.title, ch.url, g.id).run();
       return null;
     }
     if (key === 'text') {
@@ -622,6 +710,27 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     }
     if (!g) { await showPanel(); return 'Конкурса нет.'; }
 
+    if (action === 'channel') {
+      if (!PRE.includes(g.status)) return 'Пост уже опубликован.';
+      const list = await listChannels();
+      const rows = list.map((ch) => [btn(`${ch.chat_id === g.channel_id ? '✅ ' : ''}${ch.title || ch.username || ch.chat_id}`.slice(0, 60), `a:pick:${ch.chat_id}`)]);
+      rows.push([btn(`${g.channel_id ? '' : '✅ '}По умолчанию: ${c.channelId}`.slice(0, 60), 'a:set:channel:-')]);
+      await setState(uid, 'channel', g.id);
+      await edit(chat, mid, `📢 <b>В какой канал публиковать конкурс?</b>\n\nВыбери из списка. Сейчас: <b>${esc(chTitle(g))}</b>.\n\n` +
+        'Нет нужного канала? Добавь бота туда админом с правом публикации, и канал появится здесь сам. ' +
+        'Если бот уже админ, а канала нет в списке, перешли сюда любой пост из канала или пришли его @имя.',
+        kb([...rows, [btn('✖️ Отмена', 'a:panel')]]));
+      return null;
+    }
+    if (action === 'pick') {
+      const ch = await db.prepare('SELECT * FROM channels WHERE chat_id = ? AND is_admin = 1').bind(key).first();
+      if (!ch) return 'Канал не найден, обнови список.';
+      const err = await applySetting(g, 'channel', ch);
+      if (err) return err;
+      await clearState(uid);
+      await showPanel();
+      return `Канал: ${ch.title}`;
+    }
     if (QUESTIONS[action]) {
       if (action === 'start' && !PRE.includes(g.status)) return 'Конкурс уже начался.';
       const [text, rows] = QUESTIONS[action]();
@@ -688,6 +797,15 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
       const p = await panel(g);
       return send(chat, p.text, { reply_markup: p.reply_markup });
     }
+    const fwd = forwardedChannel(msg);
+    if (st.awaiting === 'channel' && fwd) {
+      const ch = await registerChannel(fwd.id);
+      const err = ch.error || await applySetting(g, 'channel', ch);
+      if (err) return send(chat, `${esc(err)}\nПопробуй ещё раз.`, { reply_markup: kb([[btn('✖️ Отмена', 'a:panel')]]) });
+      await clearState(msg.from.id);
+      const p = await panel(await q.giveaway(g.id));
+      return send(chat, `✅ Сохранил.\n\n${p.text}`, { reply_markup: p.reply_markup });
+    }
     const raw = st.awaiting === 'text'
       ? entitiesToHtml(msg.text || msg.caption || '', msg.entities || msg.caption_entities || []).trim()
       : String(msg.text || '').trim();
@@ -736,6 +854,11 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     if (isAdmin(msg.from.id)) {
       const st = await getState(msg.from.id);
       if (st) return adminAnswer(msg, st);
+      const fwd = forwardedChannel(msg);
+      if (fwd) {
+        const ch = await registerChannel(fwd.id);
+        return send(msg.chat.id, ch.error ? esc(ch.error) : `📢 Канал «${esc(ch.title)}» добавлен, его можно выбрать в карточке конкурса.`);
+      }
     }
     if (cmd === '/start') return openGiveaway(msg.chat.id, msg.from, null);
     if (await winnerMessage(msg)) return;
@@ -750,7 +873,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
 
     if (kind === 'chk') {
       await openGiveaway(chat, cb.from, Number(a), mid);
-      const member = await isChannelMember(tg, c.channelId, cb.from.id);
+      const member = await isChannelMember(tg, chId(await q.giveaway(Number(a))), cb.from.id);
       return answer(member ? '' : 'Пока не вижу подписки на канал 🤔', !member);
     }
     if (kind === 'join') {
@@ -768,7 +891,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
     if (kind === 'pub' && isAdmin(cb.from.id)) {
       const r = await publish(Number(a));
       if (!r.error || /уже опубликованы/.test(r.error)) {
-        await tg.call('editMessageReplyMarkup', { chat_id: chat, message_id: mid, reply_markup: { inline_keyboard: [[{ text: '✅ Опубликовано', url: c.channelUrl }]] } }).catch(() => {});
+        await tg.call('editMessageReplyMarkup', { chat_id: chat, message_id: mid, reply_markup: { inline_keyboard: [[{ text: '✅ Опубликовано', url: chUrl(await q.giveaway(Number(a))) }]] } }).catch(() => {});
       }
       return answer(r.error || 'Опубликовано в канал', !!r.error);
     }
@@ -789,12 +912,15 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
   }
 
   async function handleUpdate(u) {
+    await ensureSchema(db);
+    if (u.my_chat_member) return onMyChatMember(u.my_chat_member);
     if (u.message) return onMessage(u.message);
     if (u.callback_query) return onCallback(u.callback_query);
   }
 
   /** Раз в минуту из cron: старт по расписанию, закрытие приёма, счётчик под постом. Итоги сам не подводит. */
   async function tick() {
+    await ensureSchema(db);
     const g = await q.current();
     if (!g) return;
     if (g.status === 'scheduled') {

@@ -27,7 +27,7 @@ export default {
       await tg.call('setWebhook', {
         url: `${url.origin}/tg`,
         secret_token: env.WEBHOOK_SECRET,
-        allowed_updates: ['message', 'callback_query'],
+        allowed_updates: ['message', 'callback_query', 'my_chat_member'],
         drop_pending_updates: true,
       });
       await tg.call('setMyCommands', { commands: [{ command: 'start', description: 'Участвовать в конкурсе' }] });
