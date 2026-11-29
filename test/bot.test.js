@@ -131,28 +131,94 @@ test('счётчик под постом обновляется cron-ом тол
   members.add(11);
 });
 
-test('итоги: 3 разных победителя, отписавшиеся выбывают, повторно не подводятся', async () => {
+test('итоги: по окончании только кнопка, победители по нажатию, в канал после второго нажатия', async () => {
   const ids = Array.from({ length: 10 }, (_, i) => 100 + i);
   const { bot, tg, db, members, setNow } = setup(ids);
   await bot.handleUpdate(msg(ADMIN, '/new 31.12.2026 20:00'));
   for (const id of ids) await bot.handleUpdate(cb(id, 'join:1'));
   // 7 человек отписались, остаются 3: они и должны победить
   for (const id of ids.slice(3)) members.delete(id);
+  const status = () => db.raw.prepare('SELECT status FROM giveaways').get().status;
+  const channelPosts = () => tg.calls.filter((c) => c.method === 'sendMessage' && c.chat_id === '@podval').length;
 
   await bot.tick(); // ещё рано
-  assert.equal(db.raw.prepare('SELECT status FROM giveaways').get().status, 'active');
+  assert.equal(status(), 'active');
 
+  // окончание: приём закрыт, админу кнопка, победителей сам не выбирает
   setNow(parseDate('31.12.2026 20:00', 180));
   await bot.tick();
+  assert.equal(status(), 'closed');
+  assert.equal(db.raw.prepare('SELECT COUNT(*) n FROM winners').get().n, 0);
+  assert.equal(last(tg, 'sendMessage', ADMIN).reply_markup.inline_keyboard[0][0].callback_data, 'draw:1');
+  await bot.tick(); // кнопка не дублируется
+  assert.equal(tg.calls.filter((c) => c.method === 'sendMessage' && /закончился/.test(c.text)).length, 1);
+  assert.equal(channelPosts(), 1);
+
+  // нажатие 1: черновик админу, в канал и победителям ничего
+  await bot.handleUpdate(cb(7, 'draw:1')); // не админ
+  assert.equal(status(), 'closed');
+  await bot.handleUpdate(cb(ADMIN, 'draw:1'));
+  assert.equal(status(), 'preview');
   const ws = db.raw.prepare('SELECT user_id, place FROM winners ORDER BY place').all();
   assert.deepEqual(ws.map((w) => w.user_id).sort(), ids.slice(0, 3));
   assert.deepEqual(ws.map((w) => w.place), [1, 2, 3]);
-  assert.match(last(tg, 'sendMessage', '@podval').text, /Итоги/);
-  for (const id of ids.slice(0, 3)) assert.match(last(tg, 'sendMessage', id).text, /победил/);
+  const draft = last(tg, 'sendMessage', ADMIN);
+  assert.match(draft.text, /Итоги/);
+  assert.equal(draft.reply_markup.inline_keyboard[0][0].callback_data, 'pub:1');
+  assert.equal(channelPosts(), 1);
+  for (const id of ids.slice(0, 3)) assert.equal(last(tg, 'sendMessage', id), undefined);
 
-  const r = await bot.draw(1);
-  assert.ok(r.error);
+  // повторное нажатие не перевыбирает победителей
+  await bot.handleUpdate(cb(ADMIN, 'draw:1'));
   assert.equal(db.raw.prepare('SELECT COUNT(*) n FROM winners').get().n, 3);
+
+  // нажатие 2: пост в канал ровно с текстом черновика, победителям в личку
+  await bot.handleUpdate(cb(ADMIN, 'pub:1'));
+  assert.equal(status(), 'drawn');
+  assert.equal(last(tg, 'sendMessage', '@podval').text, draft.text);
+  for (const id of ids.slice(0, 3)) assert.match(last(tg, 'sendMessage', id).text, /победил/);
+  await bot.handleUpdate(cb(ADMIN, 'pub:1'));
+  assert.equal(channelPosts(), 2);
+  assert.ok((await bot.draw(1)).error);
+  assert.equal(db.raw.prepare('SELECT COUNT(*) n FROM winners').get().n, 3);
+});
+
+test('расписание: пост выходит в момент начала, до этого участвовать нельзя', async () => {
+  const { bot, tg, db, setNow } = setup([500]);
+  await bot.handleUpdate(msg(ADMIN, '/new 02.12.2026 10:00 31.12.2026 20:00'));
+  const g = () => db.raw.prepare('SELECT * FROM giveaways').get();
+  assert.equal(g().status, 'scheduled');
+  assert.equal(formatDate(g().starts_at, 180), '02.12.2026 10:00');
+  assert.equal(formatDate(g().ends_at, 180), '31.12.2026 20:00');
+  assert.equal(last(tg, 'sendMessage', '@podval'), undefined);
+
+  await bot.handleUpdate(msg(500, '/start'));
+  assert.match(last(tg, 'sendMessage', 500).text, /начнётся 02\.12\.2026 10:00/);
+
+  await bot.handleUpdate(msg(ADMIN, '/begin 03.12.2026 10:00'));
+  await bot.handleUpdate(msg(ADMIN, '/end 30.12.2026 20:00'));
+  assert.equal(formatDate(g().starts_at, 180), '03.12.2026 10:00');
+  assert.equal(formatDate(g().ends_at, 180), '30.12.2026 20:00');
+
+  setNow(parseDate('02.12.2026 10:00', 180));
+  await bot.tick();
+  assert.equal(g().status, 'scheduled');
+  setNow(parseDate('03.12.2026 10:00', 180));
+  await bot.tick();
+  assert.equal(g().status, 'active');
+  const post = last(tg, 'sendMessage', '@podval');
+  assert.match(post.text, /до 30\.12\.2026 20:00/);
+  assert.equal(post.reply_markup.inline_keyboard[0][0].url, 'https://t.me/podval_bot?start=g1');
+  await bot.handleUpdate(cb(500, 'join:1'));
+  assert.equal(db.raw.prepare('SELECT COUNT(*) n FROM participants').get().n, 1);
+});
+
+test('настройки: неверные даты отклоняются', async () => {
+  const { bot, db } = setup();
+  await bot.handleUpdate(msg(ADMIN, '/new 31.12.2026 20:00 02.12.2026 10:00')); // конец раньше начала
+  await bot.handleUpdate(msg(ADMIN, '/new 30.11.2026 20:00')); // окончание в прошлом
+  await bot.handleUpdate(msg(ADMIN, '/new завтра'));
+  assert.equal(db.raw.prepare('SELECT COUNT(*) n FROM giveaways').get().n, 0);
 });
 
 test('скрин от победителя уходит админу, перерозыгрыш выбирает нового', async () => {
@@ -162,6 +228,10 @@ test('скрин от победителя уходит админу, перер
   for (const id of ids) await bot.handleUpdate(cb(id, 'join:1'));
   await bot.handleUpdate(msg(ADMIN, '/draw'));
   const w1 = db.raw.prepare('SELECT user_id FROM winners WHERE place = 1').get().user_id;
+  // до публикации итогов победитель о себе не знает, его сообщения админам не пересылаются
+  await bot.handleUpdate({ message: { message_id: 76, chat: { id: w1, type: 'private' }, from: { id: w1 }, text: 'привет' } });
+  assert.equal(last(tg, 'copyMessage'), undefined);
+  await bot.handleUpdate(cb(ADMIN, 'pub:1'));
 
   await bot.handleUpdate({ message: { message_id: 77, chat: { id: w1, type: 'private' }, from: { id: w1 }, photo: [{}] } });
   assert.equal(last(tg, 'copyMessage', ADMIN).message_id, 77);
@@ -186,6 +256,7 @@ test('если победитель заблокировал бота, адми�
   await bot.handleUpdate(cb(300, 'join:1'));
   tg.blocked.add(300);
   await bot.handleUpdate(msg(ADMIN, '/draw'));
+  await bot.handleUpdate(msg(ADMIN, '/publish'));
   assert.ok(tg.calls.some((c) => c.method === 'sendMessage' && c.chat_id === ADMIN && /Не смог написать/.test(c.text)));
 });
 
