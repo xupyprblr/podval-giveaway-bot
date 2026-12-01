@@ -266,7 +266,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
       : 'Участников не нашлось 😢';
     const head = g.result_text || '🎄 <b>Итоги новогоднего конкурса!</b>';
     const text = `${head}\n\nУчастников: <b>${total}</b>\n\n<b>Победители:</b>\n${list}\n\n` +
-      `Победители, бот уже написал вам в личку. Подтвердите подписку на YouTube в течение ${c.confirmHours} ч, иначе приз уйдёт другому участнику.`;
+      `Победители, бот уже написал вам в личку.`;
     return { text, ws, total, list };
   }
 
