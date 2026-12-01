@@ -179,13 +179,13 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
       };
     }
     return {
-      text: `✅ Подписка на Telegram-канал есть.\n\n<b>Шаг 2 из 2.</b> Подпишись на YouTube-канал и нажми «Я подписан».\n\nПобедителя попросим показать подписку на YouTube, так что подпишись по-честному 🙂`,
+      text: `✅ Подписка на Telegram-канал есть.\n\n<b>Шаг 2 из 2.</b> Подпишись на YouTube-канал и нажми «Я подписан».\n\nПодписывайся по-честному: организаторы могут проверить подписку у победителей 🙂`,
       reply_markup: { inline_keyboard: [[{ text: '▶️ Открыть YouTube', url: c.youtubeUrl }], [{ text: '✅ Я подписан на YouTube', callback_data: `join:${g.id}` }]] },
     };
   }
 
   function doneText(g, p) {
-    return `🎉 <b>Ты в игре!</b> Твой номер участника: <b>№${p.number}</b>.\n\nПриём заявок ${until(g)}, итоги объявим в канале. Не отписывайся от Telegram и YouTube: перед розыгрышем бот проверит подписку, а победитель покажет подписку на YouTube.`;
+    return `🎉 <b>Ты в игре!</b> Твой номер участника: <b>№${p.number}</b>.\n\nПриём заявок ${until(g)}, итоги объявим в канале. Не отписывайся от Telegram и YouTube: перед розыгрышем бот проверит подписку на канал.`;
   }
 
   async function openGiveaway(chatId, user, gid, editMessageId) {
@@ -249,7 +249,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
 
   async function congratulate(g, p, place) {
     const text = `🎉 <b>Поздравляем, ты победил в новогоднем конкурсе Подвального акробата!</b> (место ${place}, твой номер №${p.number})\n\n` +
-      `Чтобы забрать ${esc(c.prize)}, в течение <b>${c.confirmHours} ч</b> пришли сюда скриншот или запись экрана, где видна твоя подписка на YouTube-канал. Без подтверждения приз разыграем заново.`;
+      `Организаторы скоро свяжутся с тобой, чтобы передать ${esc(c.prize)}. Если есть вопросы, пиши прямо сюда.`;
     try {
       await send(p.user_id, text);
     } catch {
@@ -266,7 +266,7 @@ export function createBot({ db, tg, config, now = () => Math.floor(Date.now() / 
       : 'Участников не нашлось 😢';
     const head = g.result_text || '🎄 <b>Итоги новогоднего конкурса!</b>';
     const text = `${head}\n\nУчастников: <b>${total}</b>\n\n<b>Победители:</b>\n${list}\n\n` +
-      `Победители, бот уже написал вам в личку. Подтвердите подписку на YouTube в течение ${c.confirmHours} ч, иначе приз уйдёт другому участнику.`;
+      `Победители, бот уже написал вам в личку.`;
     return { text, ws, total, list };
   }
 
